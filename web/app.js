@@ -1092,7 +1092,7 @@
   // Configuration drafts stay in memory; the server never returns existing secrets.
   function configInputs() { return [...document.querySelectorAll('[data-config-field]')]; }
 
-  const SECRET_FIELDS = ['web_password', 'api_key', 'jwt_token', 'seedphrase', 'auth_code', 'email', 'password'];
+  const SECRET_FIELDS = ['web_password', 'api_key', 'jwt_token', 'seedphrase', 'auth_code', 'email', 'password', 'ipinfo_token'];
 
   function writeConfigForm() {
     configInputs().forEach((input) => {

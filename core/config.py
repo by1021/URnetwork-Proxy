@@ -30,11 +30,12 @@ DEFAULT_CONFIG = {
     "web_password": "admin",
     "allowed_hosts": [],
     "tls_cert_file": "",
-    "tls_key_file": ""
+    "tls_key_file": "",
+    "ipinfo_token": ""
 }
 
 CREDENTIAL_FIELDS = ("api_key", "jwt_token", "seedphrase", "auth_code", "email", "password")
-SECRET_FIELDS = (*CREDENTIAL_FIELDS, "web_password")
+SECRET_FIELDS = (*CREDENTIAL_FIELDS, "web_password", "ipinfo_token")
 KEEP_SECRET = "__KEEP_EXISTING__"
 MAX_CONFIG_BYTES = 65536
 
@@ -127,6 +128,11 @@ def validate_config(cfg):
             raise ConfigError(f"{key} 须为 {minimum}–{maximum} 之间的整数")
     if result["default_mode"] not in ("best", "country", "region", "city"):
         raise ConfigError("default_mode 须为 best、country、region 或 city")
+    ipinfo_token = result.get("ipinfo_token", "")
+    if not isinstance(ipinfo_token, str) or len(ipinfo_token) > 256:
+        raise ConfigError("ipinfo_token 须为不超过 256 字符的文本")
+    result["ipinfo_token"] = ipinfo_token.strip()
+
     country = result["default_country"]
     if not isinstance(country, str) or not re.fullmatch(r"[A-Za-z]{2}", country):
         raise ConfigError("default_country 须为两个英文字母的国家代码")

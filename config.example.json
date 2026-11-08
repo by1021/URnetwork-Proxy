@@ -82,5 +82,8 @@
   // 留空使用 .local/gateway_tls.crt 和 gateway_tls.key；首次生成需要 OpenSSL 或 cryptography。
   // 自签名证书需要在客户端导入信任，不影响目标 HTTPS 网站的独立证书校验。
   "tls_cert_file": "",
-  "tls_key_file": ""
+  "tls_key_file": "",
+
+  // IPinfo API Token (可选，用于出口 IP 国家/地理位置验证；留空或超限时自动无缝回退至备用 HTTPS 地理查询)
+  "ipinfo_token": ""
 }

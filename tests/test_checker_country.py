@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import os
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -84,14 +85,66 @@ class IpCountryTests(unittest.TestCase):
 
     def test_failed_lookup_does_not_poison_future_country_verification(self):
         opener = Mock()
-        opener.open.side_effect = [OSError("fixture outage"), OSError("fixture outage"),
-                                  response({"status": "success", "countryCode": "US"}),
-                                  response({"country": "US"})]
+        opener.open.side_effect = [OSError("fixture outage")] * 4 + [
+            response({"status": "success", "countryCode": "US"}),
+            response({"country": "US"})]
         with patch("urllib.request.build_opener", return_value=opener):
             first = checker.inspect_ip_quality("203.0.113.3")
             second = checker.inspect_ip_quality("203.0.113.3")
         self.assertFalse(first.get("country_code"))
         self.assertEqual(second.get("country_code"), "US")
+
+    def test_ipinfo_failure_falls_back_to_ipwhois(self):
+        def fixture_response(req, **kw):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "ip-api.com" in url:
+                return response({"status": "success", "isp": "Fixture ISP"})
+            if "ipinfo.io" in url:
+                raise OSError("ipinfo rate limit")
+            if "ipwho.is" in url:
+                return response({"success": True, "country_code": "US", "city": "WhoCity", "region": "WhoRegion"},
+                                url=url)
+            raise OSError("unhandled")
+
+        opener = Mock()
+        opener.open.side_effect = fixture_response
+        with patch("urllib.request.build_opener", return_value=opener):
+            info = checker.inspect_ip_quality("203.0.113.30")
+        self.assertEqual(info["country_code"], "US")
+        self.assertEqual(info["country_source"], "ipwho.is")
+        self.assertEqual(info["city"], "WhoCity")
+
+    def test_ipwhois_failure_falls_back_to_freeipapi(self):
+        def fixture_response(req, **kw):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "ip-api.com" in url:
+                return response({"status": "success", "isp": "Fixture ISP"})
+            if "ipinfo.io" in url or "ipwho.is" in url:
+                raise OSError("primary and secondary fail")
+            if "freeipapi.com" in url:
+                return response({"countryCode": "JP", "cityName": "Tokyo", "regionName": "Kanto"},
+                                url=url)
+            raise OSError("unhandled")
+
+        opener = Mock()
+        opener.open.side_effect = fixture_response
+        with patch("urllib.request.build_opener", return_value=opener):
+            info = checker.inspect_ip_quality("203.0.113.31")
+        self.assertEqual(info["country_code"], "JP")
+        self.assertEqual(info["country_source"], "freeipapi.com")
+        self.assertEqual(info["city"], "Tokyo")
+
+    def test_ipinfo_token_appended_when_configured(self):
+        opener = Mock()
+        opener.open.side_effect = [
+            response({"status": "success", "countryCode": "US"}),
+            response({"country": "US"})
+        ]
+        with patch("urllib.request.build_opener", return_value=opener), \
+             patch.dict(os.environ, {"IPINFO_TOKEN": "test_token_123"}):
+            info = checker.inspect_ip_quality("203.0.113.32")
+        self.assertEqual(info["country_code"], "US")
+        self.assertIn("token=test_token_123", opener.open.call_args_list[1].args[0].full_url)
 
     def test_successful_country_cache_expires(self):
         opener = Mock()

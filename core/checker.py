@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 """Bounded end-to-end probes: authentication, verified TLS, valid IP response."""
 import asyncio
@@ -238,6 +239,17 @@ def _cache_ip_info(ip, info):
     return dict(info)
 
 
+def _get_ipinfo_token() -> str:
+    token = os.environ.get("IPINFO_TOKEN")
+    if token:
+        return token.strip()
+    try:
+        from .config import load_config
+        return str(load_config().get("ipinfo_token", "")).strip()
+    except Exception:
+        return ""
+
+
 def inspect_ip_quality(ip: str, timeout: float = 3.0) -> dict:
     """Inspect ISP quality; only verified HTTPS geography can assert a country."""
     if not ip or not isinstance(ip, str):
@@ -295,31 +307,67 @@ def inspect_ip_quality(ip: str, timeout: float = 3.0) -> dict:
 
     # Country is always obtained over certificate-verified HTTPS, including when
     # the optional ISP query succeeded. Reject any downgrade/foreign redirect.
-    try:
-        url = f"https://ipinfo.io/{ip}/json"
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/7.88.1"})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as resp:
-            final_url = urlsplit(resp.geturl())
-            if final_url.scheme != "https" or final_url.hostname != "ipinfo.io":
-                raise ValueError("Untrusted geography response URL")
-            data = json.loads(resp.read().decode())
-            if not quality_from_ip_api:
-                org = data.get("org", "")
-                hostname = data.get("hostname", "")
-                text = f"{org} {hostname}".lower()
-                dc_kw = ("gocodeit", "ionos", "hetzner", "ovh", "digitalocean", "amazon", "hosting", "datacenter", "cloud")
-                is_dc = any(k in text for k in dc_kw)
-                res_kw = ("comcast", "charter", "spectrum", "at&t", "verizon", "cox", "sparklight", "cable", "res.")
-                is_res = any(k in text for k in res_kw) or not is_dc
-                info.update(is_residential=is_res, is_datacenter=is_dc, isp=org,
-                            org=org, city=data.get("city", ""), region=data.get("region", ""))
-            country = _country_code(data.get("country"))
-            info.update(country_code=country, country_source="ipinfo.io" if country else "",
-                        city=data.get("city", ""), region=data.get("region", ""))
-            return _cache_ip_info(ip, info)
-    except Exception:
-        pass
+    token = _get_ipinfo_token()
+    ipinfo_url = f"https://ipinfo.io/{ip}/json?token={token}" if token else f"https://ipinfo.io/{ip}/json"
+
+    def _parse_ipinfo(data):
+        country = _country_code(data.get("country"))
+        city = str(data.get("city") or "")
+        region = str(data.get("region") or "")
+        org = str(data.get("org") or "")
+        hostname = str(data.get("hostname") or "")
+        return country, city, region, org, hostname
+
+    def _parse_ipwhois(data):
+        if data.get("success") is not True:
+            return "", "", "", "", ""
+        country = _country_code(data.get("country_code"))
+        city = str(data.get("city") or "")
+        region = str(data.get("region") or "")
+        conn = data.get("connection") or {}
+        org = str(conn.get("org") or conn.get("isp") or "")
+        domain = str(conn.get("domain") or "")
+        return country, city, region, org, domain
+
+    def _parse_freeipapi(data):
+        country = _country_code(data.get("countryCode"))
+        city = str(data.get("cityName") or "")
+        region = str(data.get("regionName") or "")
+        org = str(data.get("asnOrganization") or "")
+        return country, city, region, org, ""
+
+    providers = (
+        ("ipinfo.io", ipinfo_url, "ipinfo.io", _parse_ipinfo),
+        ("ipwho.is", f"https://ipwho.is/{ip}", "ipwho.is", _parse_ipwhois),
+        ("freeipapi.com", f"https://freeipapi.com/api/json/{ip}", "freeipapi.com", _parse_freeipapi),
+    )
+
+    for source_name, source_url, expected_host, parse_fn in providers:
+        try:
+            req = urllib.request.Request(source_url, headers={"User-Agent": "curl/7.88.1"})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=timeout) as resp:
+                final_url = urlsplit(resp.geturl())
+                if final_url.scheme != "https" or final_url.hostname != expected_host:
+                    raise ValueError(f"Untrusted geography response URL from {expected_host}")
+                data = json.loads(resp.read().decode())
+                country, city, region, org, hostname = parse_fn(data)
+                if not country:
+                    continue
+                if not quality_from_ip_api:
+                    text = f"{org} {hostname}".lower()
+                    dc_kw = ("gocodeit", "ionos", "hetzner", "ovh", "digitalocean", "amazon", "hosting", "datacenter", "cloud")
+                    is_dc = any(k in text for k in dc_kw)
+                    res_kw = ("comcast", "charter", "spectrum", "at&t", "verizon", "cox", "sparklight", "cable", "res.")
+                    is_res = any(k in text for k in res_kw) or not is_dc
+                    info.update(is_residential=is_res, is_datacenter=is_dc, isp=org,
+                                org=org, city=city, region=region)
+                info.update(country_code=country, country_source=source_name,
+                            city=city or info.get("city", ""),
+                            region=region or info.get("region", ""))
+                return _cache_ip_info(ip, info)
+        except Exception:
+            continue
 
     return dict(info)
 
