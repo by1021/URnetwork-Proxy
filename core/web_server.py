@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .client import URClient
+from .account_pool import AccountPool
 from .gateway import GatewayManager, GatewayValidationError, _validate
 from .locator import CountryCatalog
 from .storage import ProcessLock
@@ -31,6 +32,11 @@ def build_client(config):
     return URClient(**{k: config.get(k, "") for k in CREDENTIAL_FIELDS},
                     api_base=config.get("api_base_url", "https://api.bringyour.com"),
                     timeout=config.get("timeout_seconds", 15))
+
+
+def build_upstream(config, legacy_client):
+    rows = config.get("accounts", [])
+    return AccountPool(rows, build_client, config, legacy_client) if rows else legacy_client
 
 
 class ApiProblem(Exception):
@@ -56,7 +62,8 @@ class ManagementApp:
         if saved.exists():
             override = json.loads(saved.read_text(encoding="utf-8"))
             self.config.update({k: override.get(k, "") for k in CREDENTIAL_FIELDS})
-        self.client = client or build_client(self.config)
+        self.legacy_client = client or build_client(self.config)
+        self.client = build_upstream(validate_config(self.config), self.legacy_client) if self.config.get("accounts") else self.legacy_client
         self.catalog = CountryCatalog(self.client)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="gateway-event-loop", daemon=True)
@@ -194,6 +201,8 @@ class ManagementApp:
 
     def settings(self):
         kind = next((k for k in CREDENTIAL_FIELDS if self.config.get(k)), "none")
+        if isinstance(self.client, AccountPool):
+            kind = "accounts"
         return dict(credential_type=kind, configured=kind != "none",
                     api_base_url=self.client.api_base,
                     web_host=getattr(self, "web_host", "127.0.0.1"),
@@ -204,18 +213,19 @@ class ManagementApp:
                             allowed_hosts=self.config.get("allowed_hosts"))
 
     def _apply_configuration(self, candidate):
-        client = self.client
+        candidate = validate_config(candidate)
+        client = self.legacy_client
         with client._lock:
             upstream_changed = any(candidate.get(key, DEFAULT_CONFIG[key]) != self.config.get(key, DEFAULT_CONFIG[key])
-                                   for key in (*CREDENTIAL_FIELDS, "api_base_url"))
+                                   for key in (*CREDENTIAL_FIELDS, "api_base_url", "accounts"))
             if upstream_changed and self.manager.has_owned_clients:
                 raise ApiProblem(409, "旧连接回收或申请尚未完成，请稍后再试")
+            rebuild_pool = upstream_changed or candidate["timeout_seconds"] != self.config.get("timeout_seconds", 15)
             self.config.update(candidate)
             auth = validate_config({k: self.config.get(k, DEFAULT_CONFIG[k])
                                     for k in ("web_username", "web_password")})
             self.web_username = auth["web_username"]
             self.web_password = auth["web_password"]
-            self.manager.client = client
             if upstream_changed:
                 client._capability_cache = None
                 if hasattr(self.manager, "invalidate_proxy_capabilities"):
@@ -232,6 +242,9 @@ class ManagementApp:
             client.jwt_payload = {}
             client.network_info = {}
             client.auth_method = "none"
+            if rebuild_pool:
+                self.client = build_upstream(candidate, client)
+                self.manager.client = self.client
         self._reset_account_cache()
         self.catalog = CountryCatalog(self.client)
         if hasattr(self.manager, "_relay_factory"):
@@ -297,7 +310,7 @@ class ManagementApp:
         self.updating_credentials = True
         try:
             candidate = self.config_editor.candidate(data)
-            identity_fields = (*CREDENTIAL_FIELDS, "api_base_url")
+            identity_fields = (*CREDENTIAL_FIELDS, "api_base_url", "accounts")
             if any(candidate.get(key, DEFAULT_CONFIG.get(key)) != self.config.get(key, DEFAULT_CONFIG.get(key))
                    for key in identity_fields):
                 await self._assert_account_idle()
@@ -315,9 +328,12 @@ class ManagementApp:
         # Return submitted secrets only, never resolved values from disk.
         for key in SECRET_FIELDS:
             candidate[key] = submitted.get(key, "")
+        candidate["accounts"] = submitted.get("accounts", self.config_editor.redacted(candidate)["accounts"])
         return {"config": candidate, "source": json.dumps(candidate, ensure_ascii=False, indent=2)}
 
     def clean_proxies(self):
+        if isinstance(self.client, AccountPool):
+            raise ApiProblem(409, "账号池模式请通过网关管理回收代理，避免清理其他用途的官方代理")
         if self.updating_credentials:
             raise ApiProblem(409, "凭据更新正在进行，请稍后再试")
         try:
@@ -345,6 +361,8 @@ class ManagementApp:
             self.updating_credentials = False
 
     async def _update_settings(self, data):
+        if isinstance(self.client, AccountPool):
+            raise ApiProblem(409, "账号池凭据请通过配置面板管理")
         # Changing accounts while old-account clients still exist risks orphaning resources.
         if await self.manager.list_gateways():
             raise ApiProblem(409, "更新账号前请先删除网关，等待旧连接回收")
@@ -378,7 +396,7 @@ class ManagementApp:
         # credentials/listener/Host settings distinct from the running snapshot.
         self.config.update({k: candidate_config[k]
                             for k in (*CREDENTIAL_FIELDS, "api_base_url", "timeout_seconds")})
-        self.client = candidate
+        self.legacy_client = self.client = candidate
         self.manager.client = candidate
         self.catalog = CountryCatalog(candidate)
         await asyncio.to_thread(self._reset_account_cache)
@@ -418,7 +436,7 @@ class ManagementApp:
         if method == "POST" and not gateway_id:
             saved, _, _, _ = self.config_editor.read()
             if any(saved.get(key, DEFAULT_CONFIG.get(key)) != self.config.get(key, DEFAULT_CONFIG.get(key))
-                   for key in (*CREDENTIAL_FIELDS, "api_base_url")):
+                   for key in (*CREDENTIAL_FIELDS, "api_base_url", "accounts")):
                 raise ApiProblem(409, "认证或 API 配置已更新，请先重启服务，再新建网关")
         self.gateway_operations += 1
         try:

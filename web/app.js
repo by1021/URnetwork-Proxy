@@ -30,6 +30,7 @@
     operation_failed: '操作失败，请稍后重试', local_bind_failed: '本地端口绑定失败，请检查占用',
     local_tls_failed: 'HTTPS 证书准备失败，请检查证书和私钥路径，或安装 OpenSSL',
     creation_backoff: '等待创建重试', owned_cleanup_pending: '旧代理资源正在回收',
+    account_pool_unavailable: '暂无健康且有空余名额的账号，稍后自动重试',
     account_proxy_limit: '官方代理名额已满', client_limit_exceeded: '官方拒绝创建：账号额度受限',
     account_proxy_inventory_unavailable: '官方套餐或代理清单暂未确认，暂停新建',
     account_creation_limit: '已达账号创建频率上限', rate_limited: '官方限制创建频率',
@@ -567,12 +568,13 @@
       if (detail) container.append(node('p', 'field-hint', detail));
     }
     if (Array.isArray(gateway.upstreams) && gateway.upstreams.length) {
+      const pooled = gateway.upstreams.some((member) => member.account_id);
       const details = node('details', 'gateway-upstreams'), list = node('ul', 'gateway-upstream-list');
-      details.append(node('summary', '', '主备线路详情'));
+      details.append(node('summary', '', pooled ? '代理线路详情' : '主备线路详情'));
       for (const member of gateway.upstreams) {
         const active = member.client_id === gateway.active_client_id;
         const status = { active: '主用', ready: '热备', suspect: '检查中', recovering: '恢复中', draining: '回收中', failed: '异常' }[member.status] || member.status || '待检测';
-        const line = node('li', '', `${active ? '主用' : status} · ${member.client_id || '—'} · ${member.exit_ip || '待验证'} · ${amount(member.latency_ms, ' ms')}${member.last_error ? ' · ' + eventMessage(member.last_error) : ''}`);
+        const line = node('li', '', `${pooled ? (active ? '当前使用' : member.status === 'ready' ? '可用' : status) : active ? '主用' : status} · ${member.account_id ? '账号 ' + member.account_id + ' · ' : ''}${member.client_id || '—'} · ${member.exit_ip || '待验证'} · ${amount(member.latency_ms, ' ms')}${member.last_error ? ' · ' + eventMessage(member.last_error) : ''}`);
         line.dataset.state = active ? 'active' : member.status || '';
         list.append(line);
       }
@@ -1111,6 +1113,20 @@
   }
 
   function renderAccount(data) {
+    if (!Array.isArray(data.accounts)) {
+      $('account-data').replaceChildren(...accountDetails(data));
+      return;
+    }
+    $('account-data').replaceChildren(...data.accounts.map((account) => {
+      const card = node('section', 'account-details');
+      card.append(node('h3', '', account.name || account.id));
+      if (account.unavailable) card.append(node('p', 'muted', '该账号配额暂不可用'));
+      else card.append(...accountDetails(account));
+      return card;
+    }));
+  }
+
+  function accountDetails(data) {
     const title = node('p', 'quota-title', '今日剩余流量');
     const remaining = node('div', 'quota-number', amount(data.remaining_gib, ' GiB'));
     const progress = node('progress', 'quota-track');
@@ -1119,8 +1135,8 @@
     progress.setAttribute('aria-label', `今日已用 ${amount(data.used_gib)} GiB，总配额 ${amount(data.daily_quota_gib)} GiB`);
     const values = node('div', 'quota-numbers'); values.append(node('span', '', `已用 ${amount(data.used_gib, ' GiB')}`), node('span', '', `共 ${amount(data.daily_quota_gib, ' GiB')}`));
     const details = node('div', 'account-details');
-    details.append(node('p', '', data.network_name || '当前账户'), node('p', 'muted', `${data.is_guest ? '访客账户' : '已连接账户'} · ${data.plan_tier || '套餐未提供'}`), node('p', 'muted', `更新于 ${timeFormat.format(new Date())}`));
-    $('account-data').replaceChildren(title, remaining, progress, values, details);
+    details.append(node('p', '', data.network_name || '当前账户'), node('p', 'muted', `${data.is_guest ? '访客账户' : '已连接账户'} · ${({ free: 'Free', pro: 'Pro', pro_founder: 'Pro (Founder)' })[data.plan] || data.plan_tier || '套餐未提供'}`), node('p', 'muted', `更新于 ${timeFormat.format(new Date())}`));
+    return [title, remaining, progress, values, details];
   }
 
   // Configuration drafts stay in memory; the server never returns existing secrets.
@@ -1226,9 +1242,10 @@
     state.configDirty = false;
     writeConfigForm(); $('config-source').value = data.source; configLines();
     const kind = ['api_key', 'jwt_token', 'auth_code', 'email', 'password', 'seedphrase'].find((key) => data.config[key]);
-    $('current-credential-type').textContent = credentialNames[kind] || '未配置';
-    $('configured-badge').textContent = kind ? '已配置' : '未配置';
-    $('configured-badge').className = `badge ${kind ? 'good' : 'neutral'}`;
+    const poolCount = data.config.accounts?.length || 0;
+    $('current-credential-type').textContent = poolCount ? `账号池 · ${poolCount} 个账号` : credentialNames[kind] || '未配置';
+    $('configured-badge').textContent = poolCount || kind ? '已配置' : '未配置';
+    $('configured-badge').className = `badge ${poolCount || kind ? 'good' : 'neutral'}`;
     $('api-base-url').textContent = data.config.api_base_url;
     $('web-server-port').textContent = String(data.active_port);
     $('config-saved-port').textContent = String(data.config.web_port);

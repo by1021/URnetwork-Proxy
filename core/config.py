@@ -31,7 +31,8 @@ DEFAULT_CONFIG = {
     "allowed_hosts": [],
     "tls_cert_file": "",
     "tls_key_file": "",
-    "ipinfo_token": ""
+    "ipinfo_token": "",
+    "accounts": [],
 }
 
 CREDENTIAL_FIELDS = ("api_key", "jwt_token", "seedphrase", "auth_code", "email", "password")
@@ -77,6 +78,32 @@ def validate_config(cfg):
     for key in CREDENTIAL_FIELDS:
         if not isinstance(result[key], str) or len(result[key]) > 8192:
             raise ConfigError(f"{key} 须为不超过 8192 字符的文本")
+    rows = result['accounts']
+    if not isinstance(rows, list) or len(rows) > 20:
+        raise ConfigError('accounts 须为最多 20 项的数组')
+    accounts, ids, credentials = [], set(), set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - {'id', 'name', *CREDENTIAL_FIELDS}:
+            raise ConfigError('账号只接受 id、name 和认证字段')
+        key = row.get('id')
+        if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', key) or key in ids:
+            raise ConfigError('账号 id 须唯一且为 1–40 位字母、数字、下划线或连字符')
+        name = row.get('name', key)
+        if not isinstance(name, str) or not name.strip() or len(name) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ConfigError('账号名称须为 1–64 字符的非空文本，不含控制字符')
+        values = {k: row.get(k, '') for k in CREDENTIAL_FIELDS}
+        if any(not isinstance(v, str) or len(v) > 8192 or v.strip() == KEEP_SECRET for v in values.values()):
+            raise ConfigError('账号凭据格式无效或过长')
+        values = {k: v.strip() for k, v in values.items() if v.strip()}
+        if ('email' in values) != ('password' in values) or len(set(values) - {'password'}) != 1:
+            raise ConfigError('每个账号须填写一种认证方式，邮箱和密码须同时填写')
+        identity = tuple(values.items())
+        if identity in credentials:
+            raise ConfigError('账号凭据重复')
+        ids.add(key)
+        credentials.add(identity)
+        accounts.append(dict(id=key, name=name.strip(), **values))
+    result['accounts'] = accounts
     for key in SECRET_FIELDS:
         if result.get(key) == KEEP_SECRET:
             raise ConfigError(f"配置字段 {key} 包含占位符 {KEEP_SECRET}，请在 config.json 中填入真实凭据或留空，不要保留占位符文本")

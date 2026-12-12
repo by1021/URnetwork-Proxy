@@ -52,8 +52,15 @@ class ConfigEditor:
 
     @staticmethod
     def redacted(config):
-        return {key: KEEP_SECRET if key in SECRET_FIELDS and value else value
-                for key, value in config.items()}
+        result = {key: KEEP_SECRET if key in SECRET_FIELDS and value else value
+                  for key, value in config.items()}
+        rows = result.get('accounts', [])
+        result['accounts'] = [
+            {k: KEEP_SECRET if k in CREDENTIAL_FIELDS and v else v
+             for k, v in row.items() if k in {'id', 'name', *CREDENTIAL_FIELDS} and isinstance(v, str)}
+            for row in rows if isinstance(row, dict)
+        ] if isinstance(rows, list) else []
+        return result
 
     def prepare(self, data, current):
         if ("source" in data) == ("config" in data):
@@ -71,6 +78,23 @@ class ConfigEditor:
                 raise ConfigError(f"请保留 {key} 占位符；清除已有凭据须显式设置空字符串")
             if config.get(key) == KEEP_SECRET:
                 config[key] = current.get(key, "")
+        rows = config.get('accounts', current.get('accounts', []))
+        previous = current.get('accounts', [])
+        old = {r['id']: r for r in previous if isinstance(r, dict) and isinstance(r.get('id'), str)} if isinstance(previous, list) else {}
+        if isinstance(rows, list):
+            config['accounts'] = []
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get('id'), str):
+                    row = dict(row)
+                    for key in CREDENTIAL_FIELDS:
+                        if row.get(key) == KEEP_SECRET:
+                            saved = old.get(row['id'], {}).get(key)
+                            if not saved:
+                                raise ConfigError('找不到待保留的账号凭据，请重新填写')
+                            row[key] = saved
+                config['accounts'].append(row)
+        else:
+            config['accounts'] = rows
         return validate_config(config)
 
     def candidate(self, data):

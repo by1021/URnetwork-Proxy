@@ -314,6 +314,9 @@ class GatewayManager:
                 for cid, member in g.members.items()]
         rows.extend(dict(client_id=cid, status="draining", last_error="owned_cleanup_pending" if item.attempts else "")
                     for cid, item in self._owned.items() if item.gateway_id == g.id and cid not in g.members)
+        if getattr(self.client, "is_account_pool", False):
+            for row in rows:
+                row["account_id"] = self.client.account_id(row["client_id"])
         result.update(pool_ready=ready, pool_target=target,
                       pool_total=sum(item.gateway_id == g.id for item in self._owned.values()),
                       pool_status="stopped" if not g.wanted else "depleted" if not ready else
@@ -321,7 +324,7 @@ class GatewayManager:
                                   "ready" if ready >= target else "filling",
                       pool_error=g.pool_error, active_client_id=active_id, upstreams=rows,
                       account_proxy_limit=self._quota_limit(), account_proxy_used=self._account_proxy_used(),
-                      account_external_proxies=self._external_owned if self._capabilities_current() else None,
+                      account_external_proxies=self._external_owned if self._account_proxy_used() is not None else None,
                       next_create_at=retry_at, supported_protocols=local_protocols, probe_errors=dict(g.probe_errors),
                       exit_city=g.exit_city, exit_region=g.exit_region)
         return result
@@ -595,13 +598,13 @@ class GatewayManager:
 
     def _single_member_mode(self, g: _Gateway) -> bool:
         # A plan reduction does not discard existing healthy backups.
-        return self._pool_target(g) == 1 and len(g.members) <= 1
+        return not getattr(self.client, "is_account_pool", False) and self._pool_target(g) == 1 and len(g.members) <= 1
 
     def _quota_limit(self) -> int | None:
         return self._capabilities.get("active_limit") if self._capabilities_current() else None
 
     def _account_proxy_used(self) -> int | None:
-        if not self._capabilities_current() or self._external_owned is None:
+        if getattr(self.client, "is_account_pool", False) or not self._capabilities_current() or self._external_owned is None:
             return None
         return len(self._owned) + self._external_owned
 
@@ -664,6 +667,8 @@ class GatewayManager:
             return True
 
     def _block_on_quota(self, g: _Gateway, failure: Callable[..., None]) -> bool:
+        if getattr(self.client, "is_account_pool", False):
+            return False  # The allocator checks official inventory for each account.
         used = self._account_proxy_used()
         limit = self._quota_limit()
         if used is not None and (limit is None or used < limit):
@@ -808,6 +813,8 @@ class GatewayManager:
                 self._global_next_create = max(self._global_next_create, self._clock() + _delay(self._global_attempts))
                 code = getattr(exc, "code", "")
                 message = code if code in ("no_unique_supply", "client_limit_exceeded", "rate_limited", "upgrade_required") else _error_code("remote_create_failed", exc)
+                if getattr(client, "is_account_pool", False) and getattr(exc, "kind", "") == "account-pool-unavailable":
+                    message = "account_pool_unavailable"
                 retry = getattr(exc, "retry_after", 0)
                 if type(retry) not in (int, float) or not math.isfinite(retry):
                     retry = 0
@@ -838,6 +845,8 @@ class GatewayManager:
             await self._discard(cid)
             return None
         if not result["ok"]:
+            if getattr(client, "is_account_pool", False):
+                client.note_unusable_proxy(cid)
             await self._discard(cid)
             if not self._alive(g, generation):
                 return None
@@ -1099,6 +1108,16 @@ class GatewayManager:
         if not self._alive(g, generation):
             return False
         owned = [item for item in self._owned.values() if item.gateway_id == g.id]
+        if getattr(self.client, "is_account_pool", False):
+            # A failed Free member must release its slot; failed cleanup on one
+            # account must not block an available slot on a different account.
+            for cid, member in list(g.members.items()):
+                if member.state != "ready" and cid not in deferred:
+                    self._retire(g, cid, immediate=True)
+                    await self._discard(cid)
+                    if not self._alive(g, generation):
+                        return False
+            return True
         pending = [item for item in owned if item.attempts]
         if pending:
             g.next_create = max(g.next_create, min(item.due for item in pending if item.due is not None))
