@@ -32,7 +32,8 @@ DEFAULT_CONFIG = {
     "tls_cert_file": "",
     "tls_key_file": "",
     "ipinfo_token": "",
-    "accounts": [],
+    "account_seedphrases": "",
+    "account_passwords": "",
 }
 
 CREDENTIAL_FIELDS = ("api_key", "jwt_token", "seedphrase", "auth_code", "email", "password")
@@ -71,6 +72,55 @@ def parse_config(text, *, max_bytes=MAX_CONFIG_BYTES, allow_comments=True):
     return cfg
 
 
+POOL_FIELDS = ('account_seedphrases', 'account_passwords')
+
+
+def pool_credentials(config):
+    """Return normalized credentials; errors contain row numbers, never input values."""
+    rows = []
+    seen = set()
+    for field in POOL_FIELDS:
+        text = config.get(field, '')
+        if not isinstance(text, str) or len(text) > MAX_CONFIG_BYTES:
+            raise ConfigError(f'{field} 须为多行文本')
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            if field == 'account_seedphrases':
+                value = ' '.join(line.split())
+                row = {'seedphrase': value}
+            else:
+                email, sep, password = line.partition('&')
+                email = email.strip()
+                if not sep or not email or not password.strip():
+                    raise ConfigError(f'账号密码第 {number} 行须为 账号&密码')
+                value = email.casefold()
+                row = {'email': email, 'password': password}
+            if any(len(v) > 8192 or v.strip() == KEEP_SECRET or any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+                   for v in row.values()):
+                raise ConfigError(f'{field} 第 {number} 行凭据格式无效或过长')
+            if (field, value) in seen:
+                raise ConfigError(f'{field} 第 {number} 行账号重复')
+            seen.add((field, value))
+            rows.append(row)
+    if len(rows) > 20:
+        raise ConfigError('账号池最多配置 20 个账号')
+    return rows
+
+
+def pool_view(config):
+    """Project legacy array configs into the multiline editor without exposing obsolete secrets."""
+    result = dict(config)
+    old = result.pop('accounts', [])
+    old = [r for r in old if isinstance(r, dict)] if isinstance(old, list) else []
+    for key in POOL_FIELDS:
+        result.setdefault(key, '')
+    if not any(result.get(key) for key in POOL_FIELDS):
+        result['account_seedphrases'] = '\n'.join(r['seedphrase'] for r in old if isinstance(r.get('seedphrase'), str) and r['seedphrase'])
+        result['account_passwords'] = '\n'.join(f"{r['email']}&{r['password']}" for r in old if isinstance(r.get('email'), str) and r['email'] and isinstance(r.get('password'), str))
+    return result
+
+
 def validate_config(cfg):
     if not isinstance(cfg, dict):
         raise ConfigError("配置最外层须为 JSON 对象")
@@ -78,7 +128,7 @@ def validate_config(cfg):
     for key in CREDENTIAL_FIELDS:
         if not isinstance(result[key], str) or len(result[key]) > 8192:
             raise ConfigError(f"{key} 须为不超过 8192 字符的文本")
-    rows = result['accounts']
+    rows = result.get('accounts', [])
     if not isinstance(rows, list) or len(rows) > 20:
         raise ConfigError('accounts 须为最多 20 项的数组')
     accounts, ids, credentials = [], set(), set()
@@ -103,7 +153,14 @@ def validate_config(cfg):
         ids.add(key)
         credentials.add(identity)
         accounts.append(dict(id=key, name=name.strip(), **values))
-    result['accounts'] = accounts
+    if 'accounts' in cfg:
+        result['accounts'] = accounts  # Only read the old shape for migration.
+    for field in POOL_FIELDS:
+        text = result[field]
+        if not isinstance(text, str):
+            raise ConfigError(f'{field} 须为多行文本')
+        result[field] = text.replace('\r\n', '\n').replace('\r', '\n')
+    pool_credentials(pool_view(result))
     for key in SECRET_FIELDS:
         if result.get(key) == KEEP_SECRET:
             raise ConfigError(f"配置字段 {key} 包含占位符 {KEEP_SECRET}，请在 config.json 中填入真实凭据或留空，不要保留占位符文本")

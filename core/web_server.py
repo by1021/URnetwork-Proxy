@@ -18,10 +18,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from .client import URClient
 from .account_pool import AccountPool
+from .account_owners import AccountOwners
 from .gateway import GatewayManager, GatewayValidationError, _validate
 from .locator import CountryCatalog
 from .storage import ProcessLock
-from .config import CONFIG_FILE, CREDENTIAL_FIELDS, SECRET_FIELDS, DEFAULT_CONFIG, ConfigError, parse_config, validate_config
+from .config import CONFIG_FILE, CREDENTIAL_FIELDS, SECRET_FIELDS, DEFAULT_CONFIG, ConfigError, parse_config, validate_config, POOL_FIELDS, pool_view
 from .config_editor import ConfigEditor, ConfigConflict
 from .runtime_address import detect_runtime_ips, host_allowed, runtime_info
 
@@ -34,9 +35,12 @@ def build_client(config):
                     timeout=config.get("timeout_seconds", 15))
 
 
-def build_upstream(config, legacy_client):
-    rows = config.get("accounts", [])
-    return AccountPool(rows, build_client, config, legacy_client) if rows else legacy_client
+IDENTITY_FIELDS = (*CREDENTIAL_FIELDS, 'api_base_url')
+ACCOUNT_FIELDS = (*POOL_FIELDS, 'accounts')
+
+
+def config_changed(before, after, fields):
+    return any(before.get(k, DEFAULT_CONFIG.get(k, [])) != after.get(k, DEFAULT_CONFIG.get(k, [])) for k in fields)
 
 
 class ApiProblem(Exception):
@@ -63,7 +67,9 @@ class ManagementApp:
             override = json.loads(saved.read_text(encoding="utf-8"))
             self.config.update({k: override.get(k, "") for k in CREDENTIAL_FIELDS})
         self.legacy_client = client or build_client(self.config)
-        self.client = build_upstream(validate_config(self.config), self.legacy_client) if self.config.get("accounts") else self.legacy_client
+        self.owners = AccountOwners(self.state_dir / 'account_owners.json', build_client)
+        rows = self.owners.plan(validate_config(self.config)) if any(self.config.get(k) for k in ACCOUNT_FIELDS) else []
+        self.client = AccountPool(rows, build_client, self.config, self.legacy_client) if rows else self.legacy_client
         self.catalog = CountryCatalog(self.client)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="gateway-event-loop", daemon=True)
@@ -71,6 +77,9 @@ class ManagementApp:
             "cert_file": self.config.get("tls_cert_file", ""),
             "key_file": self.config.get("tls_key_file", ""),
         })
+        if isinstance(self.manager, GatewayManager):
+            self.manager.pool_owner_cleanup = self.owners.remove
+            self.manager.pool_owner_prune = self._prune_after_cleanup
         self.sessions = {}
         self.login_attempts = deque()
         self.auth_lock = threading.Lock()
@@ -125,6 +134,7 @@ class ManagementApp:
         self.started = True
         self.call(self.manager.initialize())
         self._restore_gateway_auth()
+        self._last_loaded_revision = self.config_editor.read()[1]
 
     def call(self, coroutine):
         future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
@@ -216,11 +226,10 @@ class ManagementApp:
         candidate = validate_config(candidate)
         client = self.legacy_client
         with client._lock:
-            upstream_changed = any(candidate.get(key, DEFAULT_CONFIG[key]) != self.config.get(key, DEFAULT_CONFIG[key])
-                                   for key in (*CREDENTIAL_FIELDS, "api_base_url", "accounts"))
+            upstream_changed = config_changed(self.config, candidate, IDENTITY_FIELDS)
             if upstream_changed and self.manager.has_owned_clients:
                 raise ApiProblem(409, "旧连接回收或申请尚未完成，请稍后再试")
-            rebuild_pool = upstream_changed or candidate["timeout_seconds"] != self.config.get("timeout_seconds", 15)
+            self.config.pop('accounts', None)
             self.config.update(candidate)
             auth = validate_config({k: self.config.get(k, DEFAULT_CONFIG[k])
                                     for k in ("web_username", "web_password")})
@@ -242,9 +251,9 @@ class ManagementApp:
             client.jwt_payload = {}
             client.network_info = {}
             client.auth_method = "none"
-            if rebuild_pool:
-                self.client = build_upstream(candidate, client)
-                self.manager.client = self.client
+        if isinstance(self.client, AccountPool):
+            for _, pooled_client in self.client.clients.values():
+                pooled_client.timeout = candidate["timeout_seconds"]
         self._reset_account_cache()
         self.catalog = CountryCatalog(self.client)
         if hasattr(self.manager, "_relay_factory"):
@@ -257,6 +266,48 @@ class ManagementApp:
             self.manager._relay_factory = lambda *a, **kw: _default_relay(
                 *a, **kw, tls_config={"state_dir": self.state_dir, **tls_cfg})
 
+    def _prune_after_cleanup(self):
+        if not self.updating_credentials:
+            self._prune_pool_owners()
+
+    def _prune_pool_owners(self):
+        try:
+            self.owners.retain(getattr(self.client, 'clients', {}), self.manager._owned)
+        except OSError:
+            self.manager._event('', 'warning', 'state_write_failed')
+
+    async def _commit_configuration(self, candidate, revision=None):
+        candidate = validate_config(candidate)
+        identity = config_changed(self.config, candidate, IDENTITY_FIELDS)
+        pool = config_changed(self.config, candidate, ACCOUNT_FIELDS) or (identity and isinstance(self.client, AccountPool))
+        if identity and revision is not None:
+            await self._assert_account_idle()
+        if not pool:
+            snapshot = self.config_editor.save(candidate, revision) if revision is not None else None
+            await asyncio.to_thread(self._apply_configuration, candidate)
+            return snapshot
+
+        async def replace():
+            previous = self.client if isinstance(self.client, AccountPool) else None
+            rows = self.owners.plan(candidate)
+            client = AccountPool(rows, build_client, candidate, self.legacy_client, previous) if rows else self.legacy_client
+            snapshot = self.config_editor.save(candidate, revision) if revision is not None else None
+            await asyncio.to_thread(self._apply_configuration, candidate)
+            self.client = client
+            self.catalog = CountryCatalog(client)
+            self.account_cache = (0, None)
+            if isinstance(self.manager, GatewayManager):
+                self.manager.replace_pool(client)
+                self._prune_pool_owners()
+            else:
+                self.manager.client = client
+            return snapshot
+
+        if isinstance(self.manager, GatewayManager):
+            async with self.manager._create_lock:
+                return await replace()
+        return await replace()
+
     async def _reload_configuration(self):
         # Apply the latest disk revision on the same loop as settings mutations.
         snapshot = self.config_editor.read()
@@ -265,7 +316,7 @@ class ManagementApp:
             self.updating_credentials = True
             try:
                 # The owning loop serializes mutations; a worker waits on URClient's I/O locks.
-                await asyncio.to_thread(self._apply_configuration, config)
+                await self._commit_configuration(config)
                 self._last_loaded_revision = revision
             finally:
                 self.updating_credentials = False
@@ -282,7 +333,9 @@ class ManagementApp:
                     self._last_loaded_revision = revision
             except Exception:
                 pass
-        redacted = dict(config) if reveal else self.config_editor.redacted(config)
+        redacted = pool_view(config) if reveal else self.config_editor.redacted(config)
+        old_rows = config.get("accounts")
+        obsolete = sum(1 for row in old_rows if isinstance(row, dict) and not (row.get("seedphrase") or row.get("email"))) if isinstance(old_rows, list) else 0
         restart_fields = []
         if config.get("web_port") != self.web_port:
             restart_fields.append("web_port")
@@ -290,7 +343,7 @@ class ManagementApp:
             restart_fields.append("web_host")
         return dict(config=redacted, source=json.dumps(redacted, ensure_ascii=False, indent=2),
                     revision=revision, file="config.json", exists=exists,
-                    legacy_credentials=legacy, active_host=self.web_host, active_port=self.web_port,
+                    legacy_credentials=legacy, legacy_pool_accounts=obsolete, active_host=self.web_host, active_port=self.web_port,
                     restart_required=bool(restart_fields), restart_fields=restart_fields)
 
     async def _assert_account_idle(self):
@@ -310,12 +363,7 @@ class ManagementApp:
         self.updating_credentials = True
         try:
             candidate = self.config_editor.candidate(data)
-            identity_fields = (*CREDENTIAL_FIELDS, "api_base_url", "accounts")
-            if any(candidate.get(key, DEFAULT_CONFIG.get(key)) != self.config.get(key, DEFAULT_CONFIG.get(key))
-                   for key in identity_fields):
-                await self._assert_account_idle()
-            snapshot = self.config_editor.save(candidate, data["revision"])
-            await asyncio.to_thread(self._apply_configuration, candidate)
+            snapshot = await self._commit_configuration(candidate, data['revision'])
             self._last_loaded_revision = snapshot[1]
             return self.configuration(snapshot)
         finally:
@@ -328,7 +376,6 @@ class ManagementApp:
         # Return submitted secrets only, never resolved values from disk.
         for key in SECRET_FIELDS:
             candidate[key] = submitted.get(key, "")
-        candidate["accounts"] = submitted.get("accounts", self.config_editor.redacted(candidate)["accounts"])
         return {"config": candidate, "source": json.dumps(candidate, ensure_ascii=False, indent=2)}
 
     def clean_proxies(self):
@@ -435,8 +482,7 @@ class ManagementApp:
             raise ApiProblem(409, "凭据更新正在进行，请稍后操作网关")
         if method == "POST" and not gateway_id:
             saved, _, _, _ = self.config_editor.read()
-            if any(saved.get(key, DEFAULT_CONFIG.get(key)) != self.config.get(key, DEFAULT_CONFIG.get(key))
-                   for key in (*CREDENTIAL_FIELDS, "api_base_url", "accounts")):
+            if config_changed(self.config, saved, (*IDENTITY_FIELDS, *ACCOUNT_FIELDS)):
                 raise ApiProblem(409, "认证或 API 配置已更新，请先重启服务，再新建网关")
         self.gateway_operations += 1
         try:

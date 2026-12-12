@@ -217,6 +217,8 @@ class GatewayManager:
                  relay_factory: Callable[..., Any] | None = None,
                  tls_config: dict[str, Any] | None = None) -> None:
         self.client = client
+        self.pool_owner_cleanup = None
+        self.pool_owner_prune = None
         self.state_path = Path(state_path)
         self._probe = probe or _default_probe
         self._relay_factory = relay_factory or (lambda *a, **kw: _default_relay(
@@ -258,6 +260,31 @@ class GatewayManager:
     def has_owned_clients(self) -> bool:
         """Credential guard: active/draining/pending IDs or an in-flight allocation."""
         return bool(self._owned or self._inflight_creates)
+
+    def replace_pool(self, client):
+        """Called on the owning loop under the create lock after config persistence."""
+        self.client = client
+        self.invalidate_proxy_capabilities()
+        self._account_creates.clear()
+        self._global_attempts, self._global_next_create = 0, 0.0
+        self._rejection_version += 1
+        keys = getattr(client, 'clients', {})
+        for g in self._gateways.values():
+            for cid in list(g.members):
+                owner = cid.split('.', 2)[1] if cid.startswith('pool.') and cid.count('.') >= 2 else ''
+                if (owner and owner not in keys) or (not owner and getattr(client, 'is_account_pool', False)):
+                    self._retire(g, cid, immediate=True)
+            if g.wanted and not g.deleting:
+                if g.upstream is None and not self._activate_backup(g):
+                    self._failure(g, 'creation_backoff', 'degraded')
+                g.attempts, g.next_create = 0, 0.0
+                if not g.auth_missing:
+                    self._ensure_fill(g, g.generation, force=True)
+
+    def _eligible_candidate(self, client_id):
+        if not client_id.startswith('pool.') or client_id.count('.') < 2:
+            return not getattr(self.client, 'is_account_pool', False)
+        return client_id.split('.', 2)[1] in getattr(self.client, 'clients', {})
 
     @staticmethod
     def _clock() -> float:
@@ -841,7 +868,7 @@ class GatewayManager:
             await self._discard(cid)
             return None
         result = await self._probe_result(upstream)
-        if not self._alive(g, generation):
+        if not self._alive(g, generation) or not self._eligible_candidate(cid):
             await self._discard(cid)
             return None
         if not result["ok"]:
@@ -904,10 +931,15 @@ class GatewayManager:
             # Both rules passed!
             if best_candidate is not None and best_candidate[0]["client_id"] != upstream["client_id"]:
                 await self._discard(best_candidate[0]["client_id"])
+            if not self._eligible_candidate(upstream["client_id"]):
+                await self._discard(upstream["client_id"])
+                return None
             return candidate
 
         if best_candidate is not None:
-            return best_candidate
+            if self._eligible_candidate(best_candidate[0]["client_id"]):
+                return best_candidate
+            await self._discard(best_candidate[0]["client_id"])
         if country_failure:
             self._backoff(g)
             failure(g, country_failure)
@@ -1163,7 +1195,8 @@ class GatewayManager:
                 return
             if (not self._alive(g, generation)
                     or sum(m.state == "ready" for m in g.members.values()) >= self._pool_target(g)
-                    or not await self._ensure_listener(g, generation)):
+                    or not await self._ensure_listener(g, generation)
+                    or not self._eligible_candidate(candidate[0]["client_id"])):
                 await self._discard(candidate[0]["client_id"])
                 return
             upstream, result = candidate
@@ -1521,7 +1554,10 @@ class GatewayManager:
         if gateway is not None:
             self._drain_client(gateway, client_id)
         try:
-            response = await asyncio.to_thread(self.client.remove_proxy, client_id)
+            remove = self.client.remove_proxy
+            if self.pool_owner_cleanup and client_id.startswith("pool.") and not self._eligible_candidate(client_id):
+                remove = self.pool_owner_cleanup
+            response = await asyncio.to_thread(remove, client_id)
             if response is False or isinstance(response, dict) and (response.get("error") or response.get("ok") is False):
                 raise RuntimeError("remote removal rejected")
         except Exception as exc:
@@ -1540,6 +1576,9 @@ class GatewayManager:
             item.due = self._clock() + _delay(item.attempts)
             self._event(item.gateway_id, "error", "state_write_failed")
             raise
+
+        if self.pool_owner_prune:
+            self.pool_owner_prune()
 
     async def _cleanup_due(self, *, gateway_id: str | None = None) -> None:
         async with self._cleanup_lock:

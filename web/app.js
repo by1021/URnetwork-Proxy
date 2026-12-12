@@ -1242,7 +1242,10 @@
     state.configDirty = false;
     writeConfigForm(); $('config-source').value = data.source; configLines();
     const kind = ['api_key', 'jwt_token', 'auth_code', 'email', 'password', 'seedphrase'].find((key) => data.config[key]);
-    const poolCount = data.config.accounts?.length || 0;
+    const poolCount = ['account_seedphrases', 'account_passwords'].reduce((total, key) =>
+      total + String(data.config[key] || '').split(/\r?\n/).filter((line) => line.trim()).length, 0);
+    const obsolete = Number(data.legacy_pool_accounts || 0);
+    message('config-legacy-pool', obsolete ? `旧账号池有 ${obsolete} 个账号使用其他认证方式；如需保留，请先补填助记词或邮箱密码，保存后旧认证将退出账号池。` : '', 'warning');
     $('current-credential-type').textContent = poolCount ? `账号池 · ${poolCount} 个账号` : credentialNames[kind] || '未配置';
     $('configured-badge').textContent = poolCount || kind ? '已配置' : '未配置';
     $('configured-badge').className = `badge ${poolCount || kind ? 'good' : 'neutral'}`;
@@ -1271,7 +1274,8 @@
     $('settings-fields').disabled = locked;
     ['settings-save', 'config-tab-form', 'config-tab-source', 'config-discard'].forEach((id) => { $(id).disabled = locked; });
     $('refresh-settings').disabled = state.savingSettings || state.configLoading;
-    $('credential-lock').textContent = state.gateways.length ? `当前 ${state.gateways.length} 个网关；更换认证或 API 前需删除并完成回收。` : '更换认证或 API 前需完成旧代理回收。';
+    $('credential-lock').textContent = '账号池保存即生效；删除或替换账号可能断开该账号的线路。切换旧版单账号凭据或 API 地址前须先回收网关。';
+    $('config-reveal-toggle').disabled = locked || state.configDirty;
     $('config-dirty').textContent = state.savingSettings ? '正在处理…' : state.configLoading ? '正在读取…' : !state.settingsReady ? '等待读取' : state.configDirty ? '有未保存修改' : '已与文件同步';
     $('config-dirty').className = `badge ${state.configDirty ? 'warning' : state.settingsReady ? 'good' : 'neutral'}`;
   }
@@ -1319,6 +1323,8 @@
     try {
       const result = await api('/api/config', 'PUT', payload);
       acceptConfiguration(result);
+      loadAccount();
+      loadGateways();
       if (result.restart_required) {
         message('settings-success', '配置已保存并立即生效（管理服务监听端口/地址需重启生效）。', 'positive');
       } else {
@@ -1563,7 +1569,7 @@
     $('config-reveal-toggle')?.addEventListener('click', async () => {
       if (state.savingSettings || !state.settingsReady) return;
       state.configRevealed = !state.configRevealed;
-      $('config-reveal-toggle').textContent = state.configRevealed ? '🙈 脱敏展示' : '👁️ 显示明文';
+      $('config-reveal-toggle').textContent = state.configRevealed ? '隐藏其他凭据' : '显示其他凭据';
       try {
         state.configLoading = true;
         updateCredentialLock();

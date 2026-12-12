@@ -16,13 +16,23 @@ class AccountPool:
     def account_id(key):
         return key.split(".", 2)[1] if key.startswith("pool.") and key.count(".") >= 2 else ""
 
-    def __init__(self, rows, build_client, base_config, legacy_client):
+    def __init__(self, rows, build_client, base_config, legacy_client, previous=None):
         self._lock = threading.RLock()
-        self.clients = {row['id']: (row['name'], build_client({**base_config, **dict.fromkeys(CREDENTIAL_FIELDS, ""), **row})) for row in rows}
+        self.clients = {}
         self.legacy_client = legacy_client
-        self.api_base = legacy_client.api_base
-        self._attempts = {key: deque() for key in self.clients}
-        self._retry_at = {}
+        self.api_base = base_config.get('api_base_url', legacy_client.api_base).rstrip('/')
+        self._attempts, self._retry_at = {}, {}
+        for row in rows:
+            key = row['id']
+            if previous is not None and key in previous.clients and previous.api_base == self.api_base:
+                client = previous.clients[key][1]
+                self._attempts[key] = previous._attempts[key]
+                if key in previous._retry_at:
+                    self._retry_at[key] = previous._retry_at[key]
+            else:
+                client = build_client({**base_config, **dict.fromkeys(CREDENTIAL_FIELDS, ''), **row})
+                self._attempts[key] = deque()
+            self.clients[key] = (row['name'], client)
 
     def _request(self, *args, **kwargs):
         """Location catalog reads may use any working account."""

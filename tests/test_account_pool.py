@@ -1,12 +1,14 @@
 import asyncio
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from core.account_pool import AccountPool
+from core.account_owners import AccountOwners
 from core.client import ApiError
-from core.config import KEEP_SECRET, validate_config
+from core.config import ConfigError, KEEP_SECRET, pool_credentials, validate_config
 from core.config_editor import ConfigEditor
 from core.gateway import GatewayManager
 from test_gateway_country import FixtureRelay, sample
@@ -73,14 +75,39 @@ class AccountPoolTests(unittest.TestCase):
         self.assertTrue(statuses['a']['unavailable'])
         self.assertEqual(statuses['b']['remaining_gib'], 3)
 
-    def test_nested_credentials_round_trip_by_id(self):
-        cfg = validate_config({'accounts': [{'id': 'a', 'api_key': 'one'}, {'id': 'b', 'jwt_token': 'two'}]})
+    def test_multiline_credentials_round_trip_and_legacy_projection(self):
+        cfg = validate_config({'accounts': [{'id': 'a', 'seedphrase': 'example words'},
+                                            {'id': 'b', 'api_key': 'retired-secret'}], 'web_password': 'hidden'})
         with tempfile.TemporaryDirectory() as root:
             editor = ConfigEditor(Path(root) / 'config.json', Path(root) / 'legacy.json', cfg)
-            redacted = editor.redacted(cfg)
-            self.assertEqual(redacted['accounts'][0]['api_key'], KEEP_SECRET)
-            redacted['accounts'].reverse()
-            self.assertEqual(editor.prepare({'config': redacted}, cfg)['accounts'], cfg['accounts'][::-1])
+            view = editor.redacted(cfg)
+            self.assertEqual(view['account_seedphrases'], 'example words')
+            self.assertNotIn('accounts', view)
+            self.assertEqual(view['web_password'], KEEP_SECRET)
+            view['account_passwords'] = 'one@example.test&secret&part\n\ntwo@example.test&other'
+            updated = editor.prepare({'config': view}, cfg)
+            self.assertNotIn('accounts', updated)
+            self.assertEqual(pool_credentials(updated)[1]['password'], 'secret&part')
+            view['account_passwords'] += '\nONE@example.test&different'
+            with self.assertRaisesRegex(ConfigError, '第 4 行账号重复'):
+                editor.prepare({'config': view}, cfg)
+
+    def test_removed_owner_cleanup_survives_reload(self):
+        account = Account('owner')
+        with tempfile.TemporaryDirectory() as root:
+            journal = Path(root) / 'account_owners.json'
+            owners = AccountOwners(journal, lambda config: account)
+            cfg = validate_config({'account_passwords': 'email@example.test&password&suffix'})
+            owner, = owners.plan(cfg)
+            handle = f"pool.{owner['id']}.node-7"
+            account.ids.add('node-7')
+            owners.retain([], [handle])
+            restored = AccountOwners(journal, lambda config: account)
+            self.assertEqual(restored.records[owner['id']]['password'], 'password&suffix')
+            restored.remove(handle)
+            self.assertEqual(account.removed, ['node-7'])
+            restored.retain([], [])
+            self.assertEqual(restored.records, {})
 
 
 class PoolRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -129,3 +156,75 @@ class PoolRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('node-1', accounts[owner].removed)
             finally:
                 await manager.close()
+
+    async def test_panel_hot_reload_keeps_healthy_lines_and_reaps_removed_owner(self):
+        from core.config import DEFAULT_CONFIG
+        from core.web_server import ManagementApp
+
+        accounts = {key: Account(key) for key in 'abc'}
+        legacy = Account('legacy')
+        legacy._lock = threading.RLock()
+        legacy.timeout = 15
+
+        def build(cfg):
+            return accounts.get(cfg.get('seedphrase'), legacy)
+
+        async def probe(upstream):
+            return sample('US', '203.0.113.42')
+
+        class FixtureManager(GatewayManager):
+            @property
+            def _relay_factory(self):
+                return FixtureRelay
+
+            @_relay_factory.setter
+            def _relay_factory(self, value):
+                pass
+
+        with tempfile.TemporaryDirectory() as root, patch('core.web_server.build_client', side_effect=build):
+            path = Path(root)
+            manager = FixtureManager(legacy, path / 'gateways.json', probe=probe)
+            app = ManagementApp({**DEFAULT_CONFIG, 'account_seedphrases': 'a\nb'}, path,
+                                config_path=path / 'config.json', manager=manager, client=legacy)
+            manager.client = app.client
+            await manager.initialize()
+            try:
+                gateway = await manager.create_gateway(dict(enabled=True, residential_only=False, pool_size=2, port=31182))
+                gid = gateway['id']
+                async def state_ready():
+                    for _ in range(100):
+                        row, = await manager.list_gateways()
+                        if row['pool_ready'] == 2:
+                            return row
+                        await asyncio.sleep(.02)
+                    self.fail('expected 2 ready lines')
+
+                async def save(text):
+                    view = app.configuration()
+                    return await app.update_configuration({'revision': view['revision'], 'config': {
+                        **view['config'], 'account_seedphrases': text}})
+
+                before = await state_ready()
+                relay = manager._gateways[gid].relay
+                original = {row['client_id'] for row in before['upstreams']}
+                prev_ids = {id(client): key for key, (_, client) in app.client.clients.items()}
+                await save('b\na\nc')
+                self.assertEqual({row['client_id'] for row in (await state_ready())['upstreams']}, original)
+                self.assertEqual(manager._gateways[gid].relay, relay)
+                with patch.object(app.config_editor, 'save', side_effect=OSError('fixture')):
+                    with self.assertRaises(OSError):
+                        await save('b\nc')
+                self.assertEqual(len(app.client.clients), 3)
+                result = await save('b\nc')
+                self.assertEqual(result['config']['account_seedphrases'], 'b\nc')
+                self.assertEqual(manager._gateways[gid].relay, relay)
+                self.assertTrue(any(row['client_id'].startswith(f'pool.{prev_ids[id(accounts["b"])]}.')
+                                    for row in (await state_ready())['upstreams']))
+                await manager._cleanup_due()
+                self.assertEqual(accounts['a'].removed, ['node-1'])
+                self.assertEqual(accounts['b'].removed, [])
+                self.assertNotIn(prev_ids[id(accounts['a'])], app.owners.records)
+                self.assertEqual(accounts['c'].count, 1)
+            finally:
+                await manager.close()
+                app.close()
