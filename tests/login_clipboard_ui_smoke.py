@@ -52,10 +52,12 @@ class LoginClipboardUiTests(unittest.TestCase):
         cls.app.catalog.get = lambda refresh=False: {"countries": [], "source": "fixture", "stale": False,
                                                      "error": None, "updated_at": None}
         cls.app.start()
-        cls.app.call(manager.create_gateway({"name": "Copy fixture", "host": "::", "port": 31000,
-                                             "enabled": False}))
-        cls.app.call(manager.create_gateway({"name": "Encoded auth fixture", "host": "::", "port": 31001,
-                                             "enabled": False, "username": "user@例", "password": "p:a/ss?#%"}))
+        # Address actions are published only after a fixture upstream is verified.
+        for port, name, credentials in ((31000, "Copy fixture", {}),
+                                        (31001, "Encoded auth fixture", {"username": "user@例", "password": "p:a/ss?#%"})):
+            row = cls.app.call(manager.create_gateway({"name": name, "host": "::", "port": port,
+                                                       "enabled": True, "pool_size": 1, **credentials}))
+            assert row["status"] == "running" and row["supported_protocols"] == ["http", "https", "socks5"]
         cls.server = cls.start_server("127.0.0.1")
         cls.secure_url = f"http://127.0.0.1:{cls.server.server_port}"
         cls.insecure_url = f"http://proxy-ui.test:{cls.server.server_port}"

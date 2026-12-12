@@ -14,6 +14,8 @@ import time
 import re
 from datetime import datetime, timezone
 
+from .protocol import valid_proxy_port
+
 API_ERROR_CODES = frozenset(('no_unique_supply', 'client_limit_exceeded', 'rate_limited',
     'upgrade_required', 'authentication', 'invalid_location', 'rejected'))
 
@@ -264,9 +266,11 @@ class URClient:
         return res.get("seedphrase")
 
     def _capabilities_from_balance(self, balance: dict) -> dict:
-        """A Pro entitlement is an in-window live balance, not an opaque key claim."""
+        """Use the live plan label or active balance, never an opaque key claim."""
         now = datetime.now(timezone.utc)
-        is_pro = False
+        label = balance.get('plan_label')
+        label = label.strip().casefold() if isinstance(label, str) else ''
+        is_pro = label in ('pro', 'pro (founder)')
         balances = balance.get('active_transfer_balances')
         if isinstance(balances, list):
             for entry in balances:
@@ -280,8 +284,17 @@ class URClient:
                     is_pro = is_pro or start <= now < end
                 except (KeyError, TypeError, ValueError, AttributeError):
                     continue
-        return dict(is_pro=is_pro, unique_exit=is_pro, active_limit=1000 if is_pro else 5,
-                    creates_per_minute=20 if is_pro else 5, known=isinstance(balances, list))
+        if is_pro:
+            plan = 'pro_founder' if label == 'pro (founder)' else 'pro'
+            # Only an explicitly identified regular Pro plan has the default 20 cap.
+            # The Founder/overridden account limit is enforced by the official server.
+            limit = 20 if label == 'pro' else None
+        elif label == 'free' or (not label and isinstance(balances, list)):
+            plan, limit = 'free', 1
+        else:
+            plan, limit = '', None
+        return dict(plan=plan, is_pro=is_pro, unique_exit=is_pro, active_limit=limit,
+                    creates_per_minute=20 if is_pro else 5, known=bool(plan))
 
     def get_proxy_capabilities(self, refresh: bool = False) -> dict:
         """Read live plan capabilities with bounded caching and conservative unknowns."""
@@ -292,28 +305,43 @@ class URClient:
             try:
                 result = self._capabilities_from_balance(self._request('/subscription/balance'))
             except ApiError:
-                result = dict(is_pro=False, unique_exit=False, active_limit=5, creates_per_minute=5, known=False)
+                result = dict(plan="", is_pro=False, unique_exit=False, active_limit=None, creates_per_minute=5, known=False)
             self._capability_cache = (time.monotonic(), result)
             return dict(result)
 
     def get_account_status(self):
         """查询账户每日配额与使用量信息"""
-        balance_data = self._request("/subscription/balance", method="GET")
-        self._capability_cache = (time.monotonic(), self._capabilities_from_balance(balance_data))
-        start_bytes = balance_data.get("start_balance_byte_count", 0)
-        curr_bytes = balance_data.get("balance_byte_count", 0)
-        
-        return {
-            "network_name": self.network_info.get("network_name", "未知"),
-            "network_id": self.network_info.get("network_id"),
-            "auth_method": self.auth_method,
-            "auth_types": self.network_info.get("auth_types", []),
-            "daily_quota_gib": round(start_bytes / (1024**3), 2),
-            "remaining_gib": round(curr_bytes / (1024**3), 2),
-            "used_gib": round((start_bytes - curr_bytes) / (1024**3), 2),
-            "is_guest": balance_data.get("guest", False),
-            "plan_tier": balance_data.get("price_tier", {}).get("name", "standard")
-        }
+        # Bind the balance result and its cached entitlement to the same credentials.
+        with self._lock:
+            balance_data = self._request("/subscription/balance", method="GET")
+            self._capability_cache = (time.monotonic(), self._capabilities_from_balance(balance_data))
+            start_bytes = balance_data.get("start_balance_byte_count", 0)
+            curr_bytes = balance_data.get("balance_byte_count", 0)
+
+            return {
+                "network_name": self.network_info.get("network_name", "未知"),
+                "network_id": self.network_info.get("network_id"),
+                "auth_method": self.auth_method,
+                "auth_types": self.network_info.get("auth_types", []),
+                "daily_quota_gib": round(start_bytes / (1024**3), 2),
+                "remaining_gib": round(curr_bytes / (1024**3), 2),
+                "used_gib": round((start_bytes - curr_bytes) / (1024**3), 2),
+                "is_guest": balance_data.get("guest", False),
+                "plan_tier": balance_data.get("price_tier", {}).get("name", "standard")
+            }
+
+    def _hosted_proxies(self):
+        clients = self._request('/network/proxies').get('clients')
+        if not isinstance(clients, list) or not all(isinstance(row, dict) for row in clients):
+            raise ApiError(200, 'invalid-proxy-inventory')
+        return clients
+
+    def list_proxy_ids(self):
+        """Authoritative hosted inventory. The ordinary device list can omit proxies."""
+        ids = [row.get('client_id') for row in self._hosted_proxies()]
+        if any(not isinstance(cid, str) or not cid for cid in ids):
+            raise ApiError(200, 'invalid-proxy-inventory')
+        return ids
 
     def list_proxies(self):
         """
@@ -321,8 +349,7 @@ class URClient:
         对应官方接口: GET /network/proxies (404 降级为 GET /network/clients 过滤 proxy_client)
         """
         try:
-            res = self._request("/network/proxies", method="GET")
-            clients = res.get("clients", [])
+            clients = self._hosted_proxies()
         except ApiError as exc:
             if exc.status != 404:
                 raise
@@ -333,7 +360,13 @@ class URClient:
         for c in clients:
             pc = c.get("proxy_client") or {}
             spec = (c.get("device_spec") or "").lower()
-            proto = "wireguard" if (pc.get("wg_config") or "wireguard" in spec) else ("socks" if "socks" in spec else "https")
+            socks, https, http = (valid_proxy_port(pc.get(f"{key}_proxy_port")) for key in ("socks", "https", "http"))
+            if pc.get("wg_config"):
+                proto = "wireguard"
+            elif socks and ("socks" in spec or not (http or https)):
+                proto = "socks"
+            else:
+                proto = "https" if https else "http" if http else "unknown"
             formatted.append({
                 "client_id": c.get("client_id"),
                 "description": c.get("description") or c.get("device_name") or "resident proxy",
@@ -524,9 +557,22 @@ class URClient:
         token = p["auth_token"]
         password = "none"
 
-        http_port = p["http_proxy_port"]
-        socks_port = p["socks_proxy_port"]
-        https_port = p["https_proxy_port"]
+        ports = {scheme: port if valid_proxy_port(port) else None for scheme, port in
+                 (("http", p.get("http_proxy_port")), ("https", p.get("https_proxy_port")),
+                  ("socks5", p.get("socks_proxy_port")))}
+        urls = {scheme: f"{scheme}://{token}:{password}@{host}:{port}" if port else ""
+                for scheme, port in ports.items()}
+        commands = {}
+        for scheme, url in urls.items():
+            if not url:
+                continue
+            option = '--socks5-hostname' if scheme == 'socks5' else '-x'
+            argument = url.removeprefix('socks5://') if scheme == 'socks5' else url
+            commands[f'curl_{scheme}'] = f'curl -s {option} "{argument}" https://api.ipify.org'
+            if scheme != 'https':
+                commands[f'python_{scheme}'] = (
+                    f'python -c "import requests; print(requests.get(\'https://api.ipify.org\', '
+                    f'proxies={{\'http\': \'{url}\', \'https\': \'{url}\'}}, timeout=10).text.strip())"')
 
         return {
             "mode": mode,
@@ -542,21 +588,15 @@ class URClient:
             "host": host,
             "auth_token": token,
             "password": password,
-            "http_port": http_port,
-            "https_port": https_port,
-            "socks_port": socks_port,
-            "standard_http": f"http://{token}:{password}@{host}:{http_port}",
-            "standard_socks5": f"socks5://{token}:{password}@{host}:{socks_port}",
-            "standard_https": f"https://{token}:{password}@{host}:{https_port}",
-            "native_http_url": p["http_proxy_url"],
-            "native_https_url": p["https_proxy_url"],
-            "native_socks_url": p["socks_proxy_url"],
+            "http_port": ports["http"],
+            "https_port": ports["https"],
+            "socks_port": ports["socks5"],
+            "standard_http": urls["http"],
+            "standard_socks5": urls["socks5"],
+            "standard_https": urls["https"],
+            "native_http_url": (p.get("http_proxy_url") or "") if ports["http"] else "",
+            "native_https_url": (p.get("https_proxy_url") or "") if ports["https"] else "",
+            "native_socks_url": (p.get("socks_proxy_url") or "") if ports["socks5"] else "",
             "wg_config": p.get("wg_config"),
-            "test_commands": {
-                "curl_http": f'curl -s -x "http://{token}:{password}@{host}:{http_port}" https://api.ipify.org',
-                "curl_socks5": f'curl -s --socks5-hostname "{token}:{password}@{host}:{socks_port}" https://api.ipify.org',
-                "curl_https": f'curl -s -x "https://{token}:{password}@{host}:{https_port}" https://api.ipify.org',
-                "python_http": f"python -c \"import requests; print('HTTP 代理 IP:', requests.get('https://api.ipify.org', proxies={{'http': 'http://{token}:{password}@{host}:{http_port}', 'https': 'http://{token}:{password}@{host}:{http_port}'}}, timeout=10).text.strip())\"",
-                "python_socks5": f"python -c \"import requests; print('SOCKS5 代理 IP:', requests.get('https://api.ipify.org', proxies={{'http': 'socks5://{token}:{password}@{host}:{socks_port}', 'https': 'socks5://{token}:{password}@{host}:{socks_port}'}}, timeout=10).text.strip())\""
-            }
+            "test_commands": commands,
         }

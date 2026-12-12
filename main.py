@@ -20,6 +20,7 @@ from core.config import ConfigError, load_config, save_config
 from core.client import URClient
 from core.locator import fetch_live_countries, search_cities
 from core.checker import test_full_proxy
+from core.protocol import valid_proxy_port
 
 HOT_COUNTRIES = ["US", "JP", "DE", "GB", "SG", "HK", "FR", "CA", "KR", "AU"]
 
@@ -36,6 +37,17 @@ def print_banner():
 ======================================================================
 """)
 
+def proxy_endpoints(row):
+    host = row.get('host')
+    if not host:
+        return '暂无代理端点'
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    return ' | '.join(f'{label} {host}:{row[key]}' for label, key in
+                      (('HTTP', 'http_port'), ('HTTPS', 'https_port'), ('SOCKS5', 'socks_port'))
+                      if valid_proxy_port(row.get(key))) or '暂无 HTTP/HTTPS/SOCKS5 端点'
+
+
 def display_proxy_result(res, check_tunnel=True):
     host = res["host"]
     hp = res["http_port"]
@@ -49,9 +61,8 @@ def display_proxy_result(res, check_tunnel=True):
     print(f"  网页标识名称: {res.get('description', 'resident proxy')} (Client ID: {res.get('client_id')})")
     print("-" * 70)
     print("【标准格式代理 (用户名:密码@Host:端口)】")
-    print(f"  HTTP 代理:   {res['standard_http']}")
-    print(f"  SOCKS5 代理: {res['standard_socks5']}")
-    print(f"  HTTPS 代理:  {res['standard_https']}")
+    for label, key in (("HTTP", "standard_http"), ("HTTPS", "standard_https"), ("SOCKS5", "standard_socks5")):
+        print(f"  {label} 代理: {res.get(key) or '官方未下发'}")
     print("  * 提示: 密码统一填充为 'none'，避免客户端因空密码降级导致鉴权被拒。")
     print("-" * 70)
     print("【即用型测试命令 (可直接在终端中复制运行)】")
@@ -59,6 +70,8 @@ def display_proxy_result(res, check_tunnel=True):
         print(f"  cURL (HTTP):     {cmds['curl_http']}")
     if "curl_socks5" in cmds:
         print(f"  cURL (SOCKS5):   {cmds['curl_socks5']}")
+    if "curl_https" in cmds:
+        print(f"  cURL (HTTPS):    {cmds['curl_https']}")
 
     if not check_tunnel:
         print("=" * 70 + "\n")
@@ -66,17 +79,17 @@ def display_proxy_result(res, check_tunnel=True):
 
     print("-" * 70)
     print("【端到端出口 IP 深度自检】")
-    print(f"[*] 正在握手自检 SOCKS5 端口 ({host}:{sp}) 与 HTTP 端口 ({host}:{hp})...")
-    check_res = test_full_proxy(host, hp, sp, tok, pwd, timeout=12)
-    if check_res["socks_ok"]:
-        print(f"  [+] SOCKS5 握手成功! 出口 IP: {check_res['socks_result']} (延迟: {check_res['socks_ms']}ms)")
-    else:
-        print(f"  [-] SOCKS5 握手失败: {check_res['socks_result']}")
-
-    if check_res["http_ok"]:
-        print(f"  [+] HTTP 握手成功!   出口 IP: {check_res['http_result']} (延迟: {check_res['http_ms']}ms)")
-    else:
-        print(f"  [-] HTTP 握手失败:   {check_res['http_result']}")
+    print(f"[*] 正在对 {host} 已下发的协议做端到端检查…")
+    check_res = test_full_proxy(host, hp, sp, tok, pwd, timeout=12, https_port=res.get("https_port"))
+    for label, key in (("HTTP", "http"), ("HTTPS", "https"), ("SOCKS5", "socks")):
+        ok = check_res.get(f"{key}_ok")
+        if ok is None:
+            continue
+        result = check_res[f"{key}_result"]
+        if ok:
+            print(f"  [+] {label} 出口 IP: {result} (延迟: {check_res[f'{key}_ms']}ms)")
+        else:
+            print(f"  [-] {label} 检查失败: {result}")
     print("=" * 70 + "\n")
 
 def auth_management_menu(client, config):
@@ -373,7 +386,7 @@ def interactive_mode(client, config):
                     for idx, p in enumerate(proxies, 1):
                         print(f" [{idx}] {p['description']} | 协议标签: {p['protocol']}")
                         print(f"      Client ID:   {p['client_id']}")
-                        print(f"      Host / 端口: {p['host']}:{p['socks_port']} (SOCKS5) | {p['http_port']} (HTTP) | {p['https_port']} (HTTPS)")
+                        print(f"      可用端点: {proxy_endpoints(p)}")
                     print("-" * 65)
             except Exception as e:
                 print(f"[!] 获取失败: {e}\n")
@@ -574,7 +587,7 @@ def main():
         proxies = client.list_proxies()
         print(f"网页端活跃代理数: {len(proxies)}")
         for idx, p in enumerate(proxies, 1):
-            print(f"[{idx}] {p['description']} ({p['protocol']}) -> {p['host']}:{p['socks_port']} [ID: {p['client_id']}]")
+            print(f"[{idx}] {p['description']} ({p['protocol']}) -> {proxy_endpoints(p)} [ID: {p['client_id']}]")
         return
 
     if args.clean and client:

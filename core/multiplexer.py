@@ -5,7 +5,7 @@ import hmac
 import ssl
 from urllib.parse import urlsplit
 
-from .protocol import ProxyError, UpstreamError, close_writer, open_tunnel, read_address
+from .protocol import ProxyError, UpstreamError, close_writer, open_tunnel, read_address, valid_proxy_port
 
 HEADER_LIMIT = 32768
 CONNECT_ATTEMPTS = 3
@@ -138,11 +138,13 @@ class MixedProxyServer:
             raise ProxyError("Gateway has no healthy upstream")
         return dict(upstream)
 
-    def _candidates(self):
+    def _candidates(self, port_field):
         """Snapshot candidate ordering once per connection, bounded and ID-deduplicated."""
         values = self.get_candidates() if self.get_candidates else [self._upstream()]
         candidates, seen = [], set()
         for upstream in values:
+            if not valid_proxy_port(upstream.get(port_field)):
+                continue
             cid = upstream.get('client_id')
             if cid in seen:
                 continue
@@ -169,8 +171,8 @@ class MixedProxyServer:
     async def _connect_candidates(self, host=None, port=None, *, socks=False, tls=False):
         """Only connect/handshake is retried: no business bytes or success reply sent yet."""
         deadline = asyncio.get_running_loop().time() + min(self.timeout, self.connect_timeout * CONNECT_ATTEMPTS)
-        last_error = ProxyError('Gateway has no healthy upstream')
-        for upstream in self._candidates():
+        last_error = ProxyError('Gateway has no healthy upstream for this protocol')
+        for upstream in self._candidates('socks_port' if socks else 'http_port'):
             if not self._candidate_current(upstream):
                 continue
             self.task_upstreams[asyncio.current_task()] = upstream.get("client_id")
@@ -179,10 +181,10 @@ class MixedProxyServer:
                 break
             try:
                 if host is not None:
-                    protocol = 'socks' if socks else ('https' if tls and upstream.get('https_port') else 'http')
+                    protocol = 'socks' if socks else ('https' if tls and valid_proxy_port(upstream.get('https_port')) else 'http')
                     remote_r, remote_w = await open_tunnel(upstream, host, port, protocol=protocol, timeout=remaining)
                 else:
-                    context = ssl.create_default_context() if tls and upstream.get('https_port') else None
+                    context = ssl.create_default_context() if tls and valid_proxy_port(upstream.get('https_port')) else None
                     remote_r, remote_w = await asyncio.wait_for(asyncio.open_connection(
                         upstream['host'], upstream['https_port'] if context else upstream['http_port'],
                         ssl=context, limit=HEADER_LIMIT), remaining)

@@ -226,6 +226,27 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.update_gateway(row["id"], {"pool_size": 3})
         await self.filled(row["id"])
 
+    async def test_delete_does_not_cancel_a_started_remote_allocation(self):
+        self.client.error = ApiError(503)
+        row = await self.create()
+        gid = row['id']
+        g = self.manager._gateways[gid]
+        self.client.error = None
+        self.client.block_after = 1
+        now = self.manager._clock()
+        self.manager._clock = lambda: now + 61
+        g.maintenance = self.manager._spawn(self.manager._check_locked(g, g.generation))
+        try:
+            self.assertTrue(await asyncio.to_thread(self.client.entered.wait, 2))
+            deleted = await self.manager.delete_gateway(gid)
+            self.assertEqual(deleted['status'], 'deleted')
+            self.assertTrue(self.manager.has_owned_clients)  # Blocks account switching before POST returns.
+        finally:
+            self.client.release.set()
+            await asyncio.gather(g.maintenance, return_exceptions=True)
+        self.assertFalse(self.manager.has_owned_clients)
+        self.assertEqual(self.client.removed, ['pool-1'])
+
     async def test_late_candidate_probe_after_stop_does_not_restore_service(self):
         entered, release = asyncio.Event(), asyncio.Event()
         original_probe = self.manager._probe

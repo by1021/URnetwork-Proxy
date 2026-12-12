@@ -6,6 +6,16 @@ import ssl
 import struct
 
 
+# A zero or absent port means the official proxy did not offer that protocol.
+def valid_proxy_port(port):
+    return type(port) is int and 1 <= port <= 65535
+
+
+def upstream_protocols(upstream):
+    return tuple(protocol for protocol in ("http", "socks", "https")
+                 if valid_proxy_port(upstream.get(f"{protocol}_port")))
+
+
 class ProxyError(OSError):
     pass
 
@@ -103,24 +113,19 @@ async def open_tunnel(upstream, host, port, protocol='socks', timeout=20):
     Supports 'socks', 'http', and 'https' (TLS-encrypted HTTP CONNECT) upstream."""
     if protocol not in ('socks', 'http', 'https', 'auto'):
         raise ProxyError('Unsupported upstream protocol')
-    if protocol == 'https' and not upstream.get('https_port'):
-        raise ProxyError('HTTPS upstream port is missing')
+    actual = ('https' if valid_proxy_port(upstream.get('https_port')) else 'socks') if protocol == 'auto' else protocol
+    upstream_port = upstream.get(f'{actual}_port')
+    if not valid_proxy_port(upstream_port):
+        raise ProxyError('Upstream protocol is not offered')
     stage = 'dial'
+
     async def connect():
         nonlocal stage
-        use_https = (protocol == 'https') or (protocol == 'auto' and upstream.get('https_port'))
         try:
-            if use_https and upstream.get('https_port'):
-                ssl_ctx = ssl.create_default_context()
-                reader, writer = await asyncio.open_connection(
-                    upstream['host'], upstream['https_port'], ssl=ssl_ctx, limit=32768)
-                fn = http_connect
-            else:
-                actual_proto = 'http' if protocol == 'http' else 'socks'
-                target_port = upstream['http_port'] if actual_proto == 'http' else upstream['socks_port']
-                reader, writer = await asyncio.open_connection(
-                    upstream['host'], target_port, limit=32768)
-                fn = http_connect if actual_proto == 'http' else socks_connect
+            context = ssl.create_default_context() if actual == 'https' else None
+            reader, writer = await asyncio.open_connection(
+                upstream['host'], upstream_port, ssl=context, limit=32768)
+            fn = socks_connect if actual == 'socks' else http_connect
         except OSError as exc:
             raise UpstreamError('Upstream connection failed', 'dial') from exc
 

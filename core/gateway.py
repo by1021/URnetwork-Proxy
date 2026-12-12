@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import ipaddress
@@ -25,6 +26,7 @@ import time
 from typing import Any, Awaitable, Callable
 import uuid
 
+from .protocol import upstream_protocols
 from .tls_helper import TLSConfigurationError
 
 
@@ -37,6 +39,7 @@ CAPABILITY_TTL = 60.0
 REPAIR_GRACE_SECONDS = 150.0
 PROBE_TIMEOUT = 35.0
 EVENT_LIMIT = 1000
+_STALE_ACCOUNT = object()
 CONFIG_DEFAULTS = {
     "name": "Gateway", "host": "127.0.0.1", "port": 31000, "mode": "best",
     "country_code": "", "location_id": None, "enabled": False,
@@ -174,6 +177,7 @@ class _Gateway:
     bind_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     filler: asyncio.Task[Any] | None = None
     pool_error: str = ""
+    probe_errors: dict[str, str] = field(default_factory=dict)
     exit_city: str = ""
     exit_region: str = ""
     relay: Any = None
@@ -230,15 +234,17 @@ class GatewayManager:
         self._create_lock = asyncio.Lock()
         self._cleanup_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
+        self._capability_lock = asyncio.Lock()
         self._global_attempts = 0
         self._inflight_creates = 0
         self._global_next_create = 0.0
         self._rejection_version = 0
         self._account_creates: deque[float] = deque()
-        self._capabilities: dict[str, Any] = {"active_limit": 5, "creates_per_minute": 5, "known": False}
-        self._capability_client = None
+        self._capabilities: dict[str, Any] = {"active_limit": None, "creates_per_minute": 5, "known": False}
+        self._capability_source: tuple[Any, int] | None = None
+        self._capability_generation = 0
         self._capability_due = 0.0
-        self._external_owned = 0
+        self._external_owned: int | None = None
         self._offline = False
         self._control_due = 0.0
         self._control_attempts = 0
@@ -266,16 +272,19 @@ class GatewayManager:
         if ready and (not self._initialized or self._closing):
             raise RuntimeError("GatewayManager is not open")
 
-    def _event(self, gateway_id: str, level: str, message: str) -> None:
+    def _event(self, gateway_id: str, level: str, message: str, *, probe_errors=None) -> None:
         self._event_id += 1
-        self._events.append(dict(id=self._event_id, time=_timestamp(),
-                                 gateway_id=gateway_id, level=level, message=message))
+        event = dict(id=self._event_id, time=_timestamp(), gateway_id=gateway_id, level=level, message=message)
+        if probe_errors:
+            event["probe_errors"] = dict(probe_errors)
+        self._events.append(event)
 
     def events(self, after: int = 0) -> list[dict[str, Any]]:
         """Return copies of the last 1000 events; call on the manager's loop."""
         if type(after) is not int or after < 0:
             raise ValueError("after must be a nonnegative integer")
-        return [dict(event) for event in self._events if event["id"] > after]
+        return [dict(event, probe_errors=dict(event["probe_errors"])) if "probe_errors" in event else dict(event)
+                for event in self._events if event["id"] > after]
 
     def _snapshot(self, g: _Gateway) -> dict[str, Any]:
         result = {key: g.config[key] for key in CONFIG_DEFAULTS}
@@ -289,6 +298,13 @@ class GatewayManager:
                       username=g.config.get("username", ""),
                       password=g.config.get("password", ""))
         ready = sum(member.state == "ready" for member in g.members.values())
+        target = self._pool_target(g)
+        next_create = max(g.next_create, self._global_next_create) - self._clock()
+        retry_at = (datetime.fromtimestamp(round(time.time() + next_create), timezone.utc).isoformat()
+                    if g.wanted and ready < target and next_create > 0 else None)
+        # HTTPS on the local TLS listener can use a verified upstream HTTP leg.
+        offered = {key for upstream in self._ordered_upstreams(g) for key in upstream_protocols(upstream)} if g.relay else set()
+        local_protocols = (["http", "https"] if "http" in offered else []) + (["socks5"] if "socks" in offered else [])
         active_id = g.upstream.get("client_id", "") if g.upstream else ""
         rows = [dict(client_id=cid, status="active" if cid == active_id and member.state == "ready" else member.state,
                      exit_ip=member.result.get("exit_ip", ""), latency_ms=member.result.get("latency_ms", 0),
@@ -298,11 +314,15 @@ class GatewayManager:
                 for cid, member in g.members.items()]
         rows.extend(dict(client_id=cid, status="draining", last_error="owned_cleanup_pending" if item.attempts else "")
                     for cid, item in self._owned.items() if item.gateway_id == g.id and cid not in g.members)
-        result.update(pool_ready=ready, pool_total=sum(item.gateway_id == g.id for item in self._owned.values()),
+        result.update(pool_ready=ready, pool_target=target,
+                      pool_total=sum(item.gateway_id == g.id for item in self._owned.values()),
                       pool_status="stopped" if not g.wanted else "depleted" if not ready else
                                   "depleted" if g.relay is None else
-                                  "ready" if ready >= g.config["pool_size"] else "filling",
+                                  "ready" if ready >= target else "filling",
                       pool_error=g.pool_error, active_client_id=active_id, upstreams=rows,
+                      account_proxy_limit=self._quota_limit(), account_proxy_used=self._account_proxy_used(),
+                      account_external_proxies=self._external_owned if self._capabilities_current() else None,
+                      next_create_at=retry_at, supported_protocols=local_protocols, probe_errors=dict(g.probe_errors),
                       exit_city=g.exit_city, exit_region=g.exit_region)
         return result
 
@@ -549,40 +569,108 @@ class GatewayManager:
             g.next_check = self._clock() + g.config["interval"]
 
     def _failure(self, g: _Gateway, message: str, status: str = "degraded") -> None:
+        unchanged = g.last_error == message and g.status == status
         g.last_error, g.status = message, status
-        self._event(g.id, "warning", message)
+        if not unchanged or message not in ("account_proxy_limit", "account_proxy_inventory_unavailable"):
+            self._event(g.id, "warning", message, probe_errors=g.probe_errors if message.endswith("probe_failed") else None)
 
     def _pool_failure(self, g: _Gateway, message: str) -> None:
         """Replenishment failure is not an outage while a verified primary remains."""
+        unchanged = g.pool_error == message
         g.pool_error = message
         if g.upstream is None:
             self._failure(g, message, "backoff")
-        else:
-            self._event(g.id, "warning", message)
+        elif not unchanged or message not in ("account_proxy_limit", "account_proxy_inventory_unavailable"):
+            self._event(g.id, "warning", message, probe_errors=g.probe_errors if message.endswith("probe_failed") else None)
 
-    async def _refresh_capabilities(self) -> None:
-        if self._capability_client is self.client and self._clock() < self._capability_due:
-            return
-        self._capability_client, self._capability_due = self.client, self._clock() + CAPABILITY_TTL
-        getter = getattr(self.client, "get_proxy_capabilities", None)
-        self._external_owned = 0
-        self._capabilities = {"active_limit": 5, "creates_per_minute": 5, "known": False}
-        if getter is None:
-            return
-        try:
-            caps = await asyncio.to_thread(getter)
-            if isinstance(caps, dict):
-                for key in ("active_limit", "creates_per_minute"):
-                    if type(caps.get(key)) is int and caps[key] > 0:
-                        self._capabilities[key] = caps[key]
-                self._capabilities["known"] = caps.get("known", True) is True
-            listing = getattr(self.client, "list_proxies", None)
-            if self._capabilities["known"] and listing is not None:
-                proxies = await asyncio.to_thread(listing)
-                if isinstance(proxies, list):
-                    self._external_owned = sum(isinstance(p, dict) and p.get("client_id") not in self._owned for p in proxies)
-        except Exception:
-            self._capabilities = {"active_limit": 5, "creates_per_minute": 5, "known": False}
+    def _capabilities_current(self) -> bool:
+        source = self._capability_source
+        return source is not None and source[0] is self.client and source[1] == self._capability_generation
+
+    def _confirmed_free(self) -> bool:
+        return self._capabilities_current() and self._capabilities.get("plan") == "free"
+
+    def _pool_target(self, g: _Gateway) -> int:
+        return 1 if self._confirmed_free() else g.config["pool_size"]
+
+    def _single_member_mode(self, g: _Gateway) -> bool:
+        # A plan reduction does not discard existing healthy backups.
+        return self._pool_target(g) == 1 and len(g.members) <= 1
+
+    def _quota_limit(self) -> int | None:
+        return self._capabilities.get("active_limit") if self._capabilities_current() else None
+
+    def _account_proxy_used(self) -> int | None:
+        if not self._capabilities_current() or self._external_owned is None:
+            return None
+        return len(self._owned) + self._external_owned
+
+    def _account_full(self) -> bool:
+        limit, used = self._quota_limit(), self._account_proxy_used()
+        return limit is not None and used is not None and used >= limit
+
+    def invalidate_proxy_capabilities(self) -> None:
+        """Fence cached and in-flight account data after an in-place credential change."""
+        self._capability_generation += 1
+        self._capability_due = 0.0
+
+    async def _refresh_capabilities(self, *, force_inventory: bool = False) -> bool:
+        """Return whether this call refreshed the snapshot for the current account."""
+        async with self._capability_lock:
+            client, generation = self.client, self._capability_generation
+            same_client = self._capabilities_current()
+            plan_due = not same_client or self._clock() >= self._capability_due
+            if not plan_due and not force_inventory:
+                return False
+            caps = dict(self._capabilities) if same_client else {}
+            if plan_due:
+                getter = getattr(client, "get_proxy_capabilities", None)
+                try:
+                    result = await asyncio.to_thread(getter) if getter is not None else {"active_limit": 5}
+                except Exception:
+                    result = None
+                caps["known"] = isinstance(result, dict) and result.get("known", True) is True
+                if caps["known"]:
+                    limit, rate = result.get("active_limit"), result.get("creates_per_minute")
+                    caps.update(plan=result.get("plan"),
+                                active_limit=limit if type(limit) is int and limit > 0 else None,
+                                creates_per_minute=rate if type(rate) is int and rate > 0 else 5)
+                # On a failed balance query keep the last proven pool/health policy,
+                # but never use that old plan as authority to spend an account slot.
+            external = None
+            if caps["known"]:
+                try:
+                    owned_before = set(self._owned)
+                    list_ids = getattr(client, "list_proxy_ids", None)
+                    listing = getattr(client, "list_proxies", None)
+                    if list_ids is not None:
+                        ids = await asyncio.to_thread(list_ids)
+                    elif listing is not None:
+                        records = await asyncio.to_thread(listing)
+                        ids = [row["client_id"] for row in records] if isinstance(records, list) else None
+                    else:
+                        ids = []  # Injection-only clients own all their fixture resources.
+                    if isinstance(ids, list) and all(self._valid_client_id(cid) for cid in ids):
+                        # A response might contain an owned ID released during the read.
+                        external = len(set(ids) - owned_before - self._owned.keys())
+                except Exception:
+                    pass  # A failed listing is not an empty account.
+            if client is not self.client or generation != self._capability_generation:
+                return False
+            self._capabilities, self._external_owned = caps, external
+            self._capability_source = (client, generation)
+            if plan_due:
+                self._capability_due = self._clock() + CAPABILITY_TTL
+            return True
+
+    def _block_on_quota(self, g: _Gateway, failure: Callable[..., None]) -> bool:
+        used = self._account_proxy_used()
+        limit = self._quota_limit()
+        if used is not None and (limit is None or used < limit):
+            return False
+        failure(g, "account_proxy_inventory_unavailable" if used is None else "account_proxy_limit")
+        g.next_create = max(g.next_create, self._capability_due)
+        return True
 
     def _backoff(self, g: _Gateway) -> None:
         g.attempts += 1
@@ -604,20 +692,28 @@ class GatewayManager:
 
     async def _can_create(self, g: _Gateway, cfg: dict[str, Any] | None = None, *,
                           background: bool = False, generation: int | None = None) -> bool:
-        await self._refresh_capabilities()
-        if not self._alive(g, g.generation if generation is None else generation):
+        generation = g.generation if generation is None else generation
+        fresh_inventory = await self._refresh_capabilities()
+        if not self._alive(g, generation):
             return False
         now = self._clock()
         failure = self._pool_failure if background else self._failure
         if self._offline:
             online = await self._control_available()
-            if not self._alive(g, g.generation if generation is None else generation):
+            if not self._alive(g, generation):
                 return False
             if not online:
                 failure(g, "network_offline")
                 return False
+            fresh_inventory = False  # Control recovery may have taken longer than the inventory read.
+        if self._block_on_quota(g, failure):
+            return False
         if now < max(g.next_create, self._global_next_create):
-            failure(g, "creation_backoff")
+            # Keep the actual rejection visible while the retry clock is running.
+            if not (g.pool_error if background else g.last_error):
+                failure(g, "creation_backoff")
+            if g.upstream is None and g.status in ("starting", "degraded"):
+                g.status = "backoff"
             return False
         # Lingering orphans from deleted gateways should not permanently freeze creation
         orphans = [item for item in self._owned.values()
@@ -628,10 +724,6 @@ class GatewayManager:
         owned = [item for item in self._owned.values() if item.gateway_id == g.id]
         if len(owned) >= max(g.config["pool_size"], (cfg or g.config)["pool_size"]) + 1:
             failure(g, "owned_cleanup_pending")
-            return False
-        if len(self._owned) + self._external_owned >= self._capabilities["active_limit"]:
-            failure(g, "account_proxy_limit")
-            g.next_create = max(g.next_create, self._clock() + CAPABILITY_TTL)
             return False
         while self._account_creates and self._account_creates[0] <= now - 60:
             self._account_creates.popleft()
@@ -645,6 +737,12 @@ class GatewayManager:
         if len(g.creates) >= HOURLY_CREATES:
             failure(g, "hourly_creation_limit")
             return False
+        # A cached full inventory may prevent a request, but a cached empty
+        # inventory is not evidence a slot is still free. Re-read before a POST.
+        if not fresh_inventory:
+            await self._refresh_capabilities(force_inventory=True)
+            if not self._alive(g, generation) or self._block_on_quota(g, failure):
+                return False
         return True
 
     @staticmethod
@@ -655,9 +753,17 @@ class GatewayManager:
                                 *, background: bool = False) -> tuple[dict[str, Any], dict[str, Any]] | None:
         failure = self._pool_failure if background else self._failure
         async with self._create_lock:
+            client, account_generation = self.client, self._capability_generation
+
+            def same_account():
+                return client is self.client and account_generation == self._capability_generation
+
             if not self._alive(g, generation) or not await self._can_create(g, cfg, background=background, generation=generation):
                 return None
             if not self._alive(g, generation):
+                return None
+            if not same_account():
+                failure(g, "account_proxy_inventory_unavailable")
                 return None
             allocation_version = self._rejection_version
             g.creates.append(self._clock())
@@ -665,16 +771,37 @@ class GatewayManager:
             self._inflight_creates += 1
             try:
                 def _do_create():
-                    kwargs = dict(mode=cfg["mode"], target=cfg["country_code"], location_id=cfg["location_id"],
-                                  gateway_name=cfg["name"], gateway_id=g.id, residential_only=cfg["residential_only"],
-                                  location_name=cfg["location_name"], region=cfg["region"], city=cfg["city"],
-                                  region_location_id=cfg["region_location_id"])
-                    parameters = inspect.signature(self.client.create_proxy).parameters
-                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-                        kwargs = {k: v for k, v in kwargs.items() if k in parameters}
-                    # Filter a legacy callable before the request; never replay on a runtime TypeError.
-                    return self.client.create_proxy(**kwargs)
+                    # The same lock protects in-place credential changes and live URClient requests.
+                    with getattr(client, "_lock", None) or nullcontext():
+                        if not same_account():
+                            return _STALE_ACCOUNT
+                        kwargs = dict(mode=cfg["mode"], target=cfg["country_code"], location_id=cfg["location_id"],
+                                      gateway_name=cfg["name"], gateway_id=g.id, residential_only=cfg["residential_only"],
+                                      location_name=cfg["location_name"], region=cfg["region"], city=cfg["city"],
+                                      region_location_id=cfg["region_location_id"])
+                        parameters = inspect.signature(client.create_proxy).parameters
+                        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+                            kwargs = {k: v for k, v in kwargs.items() if k in parameters}
+                        # Filter a legacy callable before the request; never replay on a runtime TypeError.
+                        return client.create_proxy(**kwargs)
                 upstream = await asyncio.to_thread(_do_create)
+                if upstream is _STALE_ACCOUNT:
+                    g.creates.pop()
+                    self._account_creates.pop()
+                    if self._alive(g, generation):
+                        failure(g, "account_proxy_inventory_unavailable")
+                    return None
+                if not isinstance(upstream, dict) or not self._valid_client_id(upstream.get("client_id")):
+                    if self._alive(g, generation):
+                        self._backoff(g)
+                        failure(g, "invalid_create_response")
+                    return None
+                cid = upstream["client_id"]
+                if cid in self._owned:
+                    self._backoff(g)
+                    failure(g, "duplicate_client_id")
+                    return None
+                self._owned[cid] = _Owned(g.id)  # No idle window between the request and its ownership record.
             except Exception as exc:
                 self._global_attempts += 1
                 self._rejection_version += 1
@@ -697,18 +824,6 @@ class GatewayManager:
                 return None
             finally:
                 self._inflight_creates -= 1
-        if not isinstance(upstream, dict) or not self._valid_client_id(upstream.get("client_id")):
-            if not self._alive(g, generation):
-                return None
-            self._backoff(g)
-            failure(g, "invalid_create_response")
-            return None
-        cid = upstream["client_id"]
-        if cid in self._owned:
-            self._backoff(g)
-            failure(g, "duplicate_client_id")
-            return None
-        self._owned[cid] = _Owned(g.id)
         try:
             self._persist()  # Register ownership before any cancellable probe.
         except OSError:
@@ -730,6 +845,7 @@ class GatewayManager:
             online = await self._control_available()
             if not self._alive(g, generation):
                 return None
+            g.probe_errors = dict(result["probe_errors"])
             failure(g, "candidate_probe_failed" if online else "network_offline")
             return None
         if allocation_version == self._rejection_version:
@@ -800,7 +916,9 @@ class GatewayManager:
     async def _probe_result(self, upstream: dict[str, Any]) -> dict[str, Any]:
         try:
             result = await asyncio.wait_for(self._probe(upstream), PROBE_TIMEOUT)
-            ok = all(result.get(key) is True for key in ("ok", "http_ok", "socks_ok"))
+            protocols = upstream_protocols(upstream)
+            ok = result.get("ok") is True and result.get("http_ok") is True and all(
+                result.get(f"{key}_ok") is True for key in protocols)
             ip = str(ipaddress.ip_address(result["exit_ip"])) if result.get("exit_ip") else ""
             latency = float(result.get("latency_ms", 0.0))
             if not math.isfinite(latency) or latency < 0:
@@ -817,21 +935,24 @@ class GatewayManager:
                 countries = {"exit": country}  # Summary-only custom probes remain supported.
             elif isinstance(countries, dict):
                 countries = {key: normalize(value) for key, value in countries.items()}
-                protocols = ("http", "socks", "https") if upstream.get("https_port") else ("http", "socks")
                 for key in protocols:
                     if result.get(f"{key}_ok") is True:
                         countries.setdefault(key, "")
             else:
                 raise ValueError("invalid probe countries")
-            return dict(ok=ok, exit_ip=ip, latency_ms=latency,
+            errors = result.get("probe_errors", {})
+            errors = {key: code for key, code in errors.items() if key in ("http", "socks", "https")
+                      and isinstance(code, str) and re.fullmatch(r"[a-z_]{1,24}:[A-Za-z][A-Za-z0-9_]{0,47}", code)}
+            return dict(ok=ok, exit_ip=ip, latency_ms=latency, probe_errors=errors,
                         isp=result.get("isp", ""),
                         country_code=country, country_codes=countries,
                         country_source=str(result.get("country_source") or ""),
                         city=str(result.get("city") or ""), region=str(result.get("region") or ""),
                         is_residential=bool(is_res))
-        except Exception:
+        except Exception as exc:
+            error = "budget:TimeoutError" if isinstance(exc, asyncio.TimeoutError) else "probe:InvalidResult"
             return dict(ok=False, exit_ip="", latency_ms=0.0, isp="", is_residential=False,
-                        country_code="", country_codes={}, country_source="")
+                        country_code="", country_codes={}, country_source="", probe_errors={"check": error})
 
     def _activate(self, g: _Gateway, cid: str) -> None:
         """Loop-local publication: no lock, remote request or tunnel cancellation."""
@@ -906,10 +1027,14 @@ class GatewayManager:
     def _ensure_fill(self, g: _Gateway, generation: int, *, force: bool = False) -> None:
         if not self._alive(g, generation) or (not force and not g.config["auto_heal"]):
             return
-        if sum(member.state == "ready" for member in g.members.values()) >= g.config["pool_size"]:
+        target = self._pool_target(g)
+        now = self._clock()
+        if sum(member.state == "ready" for member in g.members.values()) >= target:
             g.pool_error = ""
-            return
-        if self._clock() < max(g.next_create, self._global_next_create):
+            # An already satisfied Free pool still needs to notice a later plan upgrade.
+            if not (self._confirmed_free() and g.config["pool_size"] > target and now >= self._capability_due):
+                return
+        if now < max(g.next_create, self._global_next_create):
             return
         if g.filler is None or g.filler.done():
             g.filler = self._spawn(self._fill_pool(g, generation))
@@ -979,8 +1104,7 @@ class GatewayManager:
             g.next_create = max(g.next_create, min(item.due for item in pending if item.due is not None))
             self._pool_failure(g, "owned_cleanup_pending")
             return False
-        full = (len(self._owned) + self._external_owned >= self._capabilities["active_limit"]
-                or len(owned) >= g.config["pool_size"] + 1)
+        full = self._account_full() or len(owned) >= g.config["pool_size"] + 1
         if not full:
             return True
         bad = next((cid for cid, member in g.members.items()
@@ -1002,12 +1126,15 @@ class GatewayManager:
     async def _fill_pool(self, g: _Gateway, generation: int) -> None:
         if not await self._ensure_listener(g, generation):
             return
+        await self._refresh_capabilities()
+        if not self._alive(g, generation):
+            return
         deferred = set()
         for cid, member in list(g.members.items()):
             if member.state != "ready" and await self._repair_member(g, cid, generation) is None:
                 deferred.add(cid)
         ready = sum(m.state == "ready" for m in g.members.values())
-        target = g.config["pool_size"] - len(deferred) if ready else g.config["pool_size"]
+        target = self._pool_target(g) - (len(deferred) if ready else 0)
         while self._alive(g, generation) and sum(m.state == "ready" for m in g.members.values()) < target:
             if not await self._reclaim_failed_slot(g, generation, deferred):
                 return
@@ -1016,7 +1143,7 @@ class GatewayManager:
             if candidate is None:
                 return
             if (not self._alive(g, generation)
-                    or sum(m.state == "ready" for m in g.members.values()) >= g.config["pool_size"]
+                    or sum(m.state == "ready" for m in g.members.values()) >= self._pool_target(g)
                     or not await self._ensure_listener(g, generation)):
                 await self._discard(candidate[0]["client_id"])
                 return
@@ -1049,11 +1176,13 @@ class GatewayManager:
             if (g.upstream is None or upstream["client_id"] != g.upstream["client_id"]) and g.members[upstream["client_id"]].result.get("exit_ip") != g.exit_ip:
                 self._activate(g, upstream["client_id"])
                 return
-        candidate = await self._candidate(g, g.config, generation, is_rotation=True)
+        keep_running = self._confirmed_free() and g.upstream is not None and g.status == "running"
+        candidate = await self._candidate(g, g.config, generation, is_rotation=True, background=keep_running)
         if candidate is not None:
             self._switch(g, candidate)
 
     def _apply_probe(self, g: _Gateway, result: dict[str, Any]) -> None:
+        g.probe_errors = dict(result["probe_errors"])
         g.last_check = _timestamp()
         g.exit_ip, g.latency_ms = result["exit_ip"], result["latency_ms"]
         g.exit_country_code = result.get("country_code", "")
@@ -1074,7 +1203,7 @@ class GatewayManager:
         if ok:
             return  # Traffic success does not replace the full geography check.
         g.next_check = min(g.next_check, self._clock() + BACKOFF_MIN)
-        if g.config["pool_size"] == 1:
+        if self._single_member_mode(g):
             return  # Preserve the published single-member consecutive-probe threshold.
         if reason not in ("dial", "authentication", "protocol") or member.state != "ready":
             return
@@ -1116,6 +1245,7 @@ class GatewayManager:
         if not active or self._activate_backup(g, cid):
             return
         g.upstream, g.failures = None, member.failures
+        g.probe_errors = dict(result["probe_errors"])
         g.revision += 1
         self._failure(g, member.error)
         self._ensure_fill(g, generation)
@@ -1142,7 +1272,7 @@ class GatewayManager:
         return await self._finish(self._check_locked(g, g.generation))
 
     async def _check_locked(self, g: _Gateway, generation: int) -> dict[str, Any]:
-        if g.config["pool_size"] > 1:
+        if not self._single_member_mode(g):
             return await self._check_pool(g, generation)
         async with g.lock:
             if not await self._ensure_listener(g, generation):
@@ -1172,6 +1302,7 @@ class GatewayManager:
                 return self._snapshot(g)
             if result["ok"]:
                 g.failures, g.last_error, g.status = 0, "", "running"
+                self._ensure_fill(g, generation)
             else:
                 g.failures += 1
                 online = await self._control_available()
@@ -1180,6 +1311,19 @@ class GatewayManager:
                 self._failure(g, "upstream_probe_failed" if online else "network_offline",
                               "degraded" if online else "offline")
                 if online and g.config["auto_heal"] and g.failures >= g.config["failures_before_rotate"]:
+                    if self._confirmed_free():
+                        await self._refresh_capabilities()
+                        if not self._alive(g, generation) or g.revision != revision or g.upstream is not upstream:
+                            return self._snapshot(g)
+                        cid = upstream["client_id"]
+                        if self._confirmed_free() and self._account_full() and cid in self._owned and cid in g.members:
+                            g.members[cid].state = "suspect"
+                            if await self._reclaim_failed_slot(g, generation, set()):
+                                # This is recovery, not a request for a distinct exit IP.
+                                candidate = await self._candidate(g, g.config, generation)
+                                if candidate is not None:
+                                    self._switch(g, candidate)
+                            return self._snapshot(g)
                     await self._rotate(g, generation)
             return self._snapshot(g)
 
@@ -1301,6 +1445,7 @@ class GatewayManager:
         g.upstream = None
         g.members.clear()
         g.pool_error, g.exit_city, g.exit_region = "", "", ""
+        g.probe_errors.clear()
         if g.relay is not None:
             try:
                 await g.relay.close()
@@ -1324,8 +1469,8 @@ class GatewayManager:
 
     async def _delete_locked(self, g: _Gateway) -> dict[str, Any]:
         async with g.lock:
-            if g.maintenance and not g.maintenance.done():
-                g.maintenance.cancel()
+            # The bumped generation prevents publication; let any in-flight POST
+            # return so its owned resource can still be recorded and reclaimed.
             try:
                 await self._stop(g)
             except Exception:

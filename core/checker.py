@@ -11,6 +11,8 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 
+from .protocol import upstream_protocols, valid_proxy_port
+
 
 def _remaining(deadline):
     left = deadline - time.monotonic()
@@ -104,10 +106,14 @@ def _probe(host, port, token, password, target_host, timeout, protocol,
            target_port=443, use_tls=True):
     start = time.monotonic()
     deadline = start + timeout
+    if not valid_proxy_port(port):
+        return False, None, 'availability:MissingPort'
     sock = None
+    phase = 'dial'
     try:
         sock = socket.create_connection((host, port), _remaining(deadline))
         if protocol == 'socks':
+            phase = 'auth'
             user, pwd = (token or '').encode(), (password or '').encode()
             has_creds = bool(user and user != b'none')
             sock.sendall(b'\x05\x01\x02' if has_creds else b'\x05\x01\x00')
@@ -123,6 +129,7 @@ def _probe(host, port, token, password, target_host, timeout, protocol,
             else:
                 if method_reply != b'\x05\x00':
                     raise OSError('SOCKS authentication method rejected')
+            phase = 'connect'
             domain = target_host.encode('idna')
             sock.sendall(b'\x05\x01\x00\x03' + bytes([len(domain)]) + domain + target_port.to_bytes(2, 'big'))
             version, rep, reserved, atyp = _recv(sock, 4, deadline)
@@ -134,29 +141,28 @@ def _probe(host, port, token, password, target_host, timeout, protocol,
             if length is None:
                 raise OSError('Invalid SOCKS reply')
             _recv(sock, length + 2, deadline)
-        elif protocol == 'https':
-            proxy_ctx = ssl.create_default_context()
-            sock.settimeout(_remaining(deadline))
-            sock = proxy_ctx.wrap_socket(sock, server_hostname=host)
-            auth = base64.b64encode(f'{token}:{password}'.encode()).decode()
-            dest = f'{target_host}:{target_port}'
-            sock.sendall((f'CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n'
-                          f'Proxy-Authorization: Basic {auth}\r\n\r\n').encode())
-            header = _head(sock, deadline)
-            if header.split(b'\r\n', 1)[0].split()[1:2] != [b'200']:
-                raise OSError('HTTPS CONNECT rejected')
         else:
+            if protocol == 'https':
+                phase = 'proxy_tls'
+                proxy_ctx = ssl.create_default_context()
+                sock.settimeout(_remaining(deadline))
+                sock = proxy_ctx.wrap_socket(sock, server_hostname=host)
+            phase = 'connect'
             auth = base64.b64encode(f'{token}:{password}'.encode()).decode()
             dest = f'{target_host}:{target_port}'
             sock.sendall((f'CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n'
                           f'Proxy-Authorization: Basic {auth}\r\n\r\n').encode())
-            header = _head(sock, deadline)
-            if header.split(b'\r\n', 1)[0].split()[1:2] != [b'200']:
-                raise OSError('HTTP CONNECT rejected')
+            status = _head(sock, deadline).split(b'\r\n', 1)[0].split()[1:2]
+            if status != [b'200']:
+                if status == [b'407']:
+                    phase = 'auth'
+                raise OSError('Proxy CONNECT rejected')
 
         if use_tls:
+            phase = 'target_tls'
             sock.settimeout(_remaining(deadline))
             sock = _TLSChannel(sock, target_host, deadline)
+        phase = 'response'
         sock.settimeout(_remaining(deadline))
         sock.sendall((f'GET / HTTP/1.1\r\nHost: {target_host}\r\n'
                       'Connection: close\r\nAccept: text/plain\r\n\r\n').encode())
@@ -187,7 +193,7 @@ def _probe(host, port, token, password, target_host, timeout, protocol,
         ip = str(ipaddress.ip_address(body.decode('ascii').strip()))
         return True, round((time.monotonic() - start) * 1000, 2), ip
     except (OSError, ValueError, IndexError) as exc:
-        return False, None, type(exc).__name__
+        return False, None, f'{phase}:{type(exc).__name__}'
     finally:
         if sock is not None:
             sock.close()
@@ -209,10 +215,11 @@ def test_https_proxy(host, port, token, password='none', target_host='api.ipify.
 
 def test_full_proxy(host, http_port, socks_port, token, password='none', timeout=15, https_port=None):
     http = test_http_proxy(host, http_port, token, password, timeout=timeout)
-    socks = test_socks5_proxy(host, socks_port, token, password, timeout=timeout)
+    socks = (test_socks5_proxy(host, socks_port, token, password, timeout=timeout)
+             if valid_proxy_port(socks_port) else (None, None, 'not_offered'))
     res = dict(http_ok=http[0], http_ms=http[1], http_result=http[2],
                socks_ok=socks[0], socks_ms=socks[1], socks_result=socks[2])
-    if https_port:
+    if valid_proxy_port(https_port):
         https = test_https_proxy(host, https_port, token, password, timeout=timeout)
         res.update(dict(https_ok=https[0], https_ms=https[1], https_result=https[2]))
     return res
@@ -374,7 +381,7 @@ def inspect_ip_quality(ip: str, timeout: float = 3.0) -> dict:
 async def probe_upstream(upstream, timeout=15):
     targets = ('api.ipify.org', 'checkip.amazonaws.com', 'icanhazip.com')
     async def one(fn, port, **kw):
-        last = (False, None, 'Probe failed')
+        last = (False, None, 'budget:TimeoutError')
         # Try primary and secondary targets, with quick retry on transient timeout
         for target in targets:
             last = await asyncio.to_thread(fn, upstream['host'], port,
@@ -395,45 +402,34 @@ async def probe_upstream(upstream, timeout=15):
         try:
             return await asyncio.wait_for(one(fn, port, **kw), timeout=timeout)
         except asyncio.TimeoutError:
-            return False, None, 'Probe timeout'
+            return False, None, 'budget:TimeoutError'
 
-    coros = [bounded_one(test_http_proxy, upstream['http_port']),
-             bounded_one(test_socks5_proxy, upstream['socks_port'])]
-    has_https = bool(upstream.get('https_port'))
-    if has_https:
-        coros.append(bounded_one(test_https_proxy, upstream['https_port']))
+    protocols = upstream_protocols(upstream)
+    functions = dict(http=test_http_proxy, socks=test_socks5_proxy, https=test_https_proxy)
+    results = await asyncio.gather(*(bounded_one(functions[key], upstream[f'{key}_port']) for key in protocols))
+    legs = dict(zip(protocols, results))
+    errors = {key: leg[2] for key, leg in legs.items() if not leg[0]}
+    if 'http' not in legs:
+        errors['http'] = 'availability:MissingPort'
 
-    results = await asyncio.gather(*coros)
-    http, socks = results[0], results[1]
-    https = results[2] if has_https else (True, None, '')
-
-    ok = http[0] and socks[0] and (https[0] if has_https else True)
-    err_parts = ['ok' if http[0] else http[2], 'ok' if socks[0] else socks[2]]
-    if has_https:
-        err_parts.append('ok' if https[0] else https[2])
-    err_str = f"HTTP: {err_parts[0]}; SOCKS5: {err_parts[1]}" + (f"; HTTPS: {err_parts[2]}" if has_https else "")
-
-    exit_ip = socks[2] if socks[0] else (http[2] if http[0] else (https[2] if https[0] else ''))
+    protocol_ips = {key: leg[2] for key, leg in legs.items() if leg[0]}
+    exit_ip = next((protocol_ips[key] for key in ('socks', 'http', 'https') if key in protocol_ips), '')
     ip_info = {}
     country_codes = {}
     if exit_ip:
-        try:
-            protocol_results = {'http': http, 'socks': socks}
-            if has_https:
-                protocol_results['https'] = https
-            protocol_ips = {protocol: result[2] for protocol, result in protocol_results.items() if result[0]}
-            # Hosted proxies can use different exits for different protocol legs.
-            ips = list(dict.fromkeys(protocol_ips.values()))
-            infos = await asyncio.gather(*(asyncio.to_thread(inspect_ip_quality, ip) for ip in ips),
-                                         return_exceptions=True)
-            by_ip = {ip: info if isinstance(info, dict) else {} for ip, info in zip(ips, infos)}
-            ip_info = by_ip[exit_ip]
-            country_codes = {protocol: by_ip[ip].get('country_code', '') for protocol, ip in protocol_ips.items()}
-        except Exception:
-            pass
+        # Hosted proxies can use different exits for different protocol legs.
+        ips = list(dict.fromkeys(protocol_ips.values()))
+        infos = await asyncio.gather(*(asyncio.to_thread(inspect_ip_quality, ip) for ip in ips),
+                                     return_exceptions=True)
+        by_ip = {ip: info if isinstance(info, dict) else {} for ip, info in zip(ips, infos)}
+        ip_info = by_ip[exit_ip]
+        country_codes = {key: by_ip[ip].get('country_code', '') for key, ip in protocol_ips.items()}
 
-    return dict(ok=ok, http_ok=http[0], socks_ok=socks[0],
-                https_ok=https[0] if has_https else True,
+    labels = dict(http='HTTP', socks='SOCKS5', https='HTTPS')
+    return dict(ok=not errors,
+                http_ok=legs.get('http', (False,))[0],
+                socks_ok=legs.get('socks', (None,))[0],
+                https_ok=legs.get('https', (None,))[0],
                 exit_ip=exit_ip,
                 isp=ip_info.get("isp", ""),
                 is_residential=bool(ip_info.get("is_residential", False)),
@@ -442,8 +438,9 @@ async def probe_upstream(upstream, timeout=15):
                 country_code=ip_info.get("country_code", ""),
                 country_source=ip_info.get("country_source", ""),
                 country_codes=country_codes,
-                latency_ms=max(http[1] or 0, socks[1] or 0, (https[1] or 0) if has_https else 0),
-                error='' if ok else err_str)
+                latency_ms=max((leg[1] or 0 for leg in legs.values()), default=0),
+                probe_errors=errors,
+                error='; '.join(f'{labels[key]}: {code}' for key, code in errors.items()))
 
 
 async def probe_control():

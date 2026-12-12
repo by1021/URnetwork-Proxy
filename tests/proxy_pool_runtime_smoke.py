@@ -2,27 +2,36 @@
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 import ssl
 import sys
 import tempfile
 import threading
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.gateway import GatewayManager
-from core.protocol import close_writer, encode_address, open_tunnel, read_address
+from core.protocol import close_writer, encode_address, open_tunnel, read_address, upstream_protocols
+from core.tls_helper import get_ssl_context
 
 TOKEN = "test-fake-key-runtime"
 
 
 class FixtureAccount:
-    def __init__(self, ports):
+    def __init__(self, ports, https_port=None):
         self.ports, self.created, self.removed = ports, [], []
+        self.https_port = https_port
         self.entered, self.release = threading.Event(), threading.Event()
 
     def get_proxy_capabilities(self):
-        return {"active_limit": 20, "creates_per_minute": 20, "known": True}
+        if self.https_port:
+            return {"plan": "free", "active_limit": 1, "creates_per_minute": 5, "known": True}
+        return {"plan": "pro", "active_limit": 20, "creates_per_minute": 20, "known": True}
+
+    def list_proxy_ids(self):
+        return [row["client_id"] for row in self.created if row["client_id"] not in self.removed]
 
     def create_proxy(self, **kwargs):
         number = len(self.created) + 1
@@ -31,7 +40,7 @@ class FixtureAccount:
             self.release.wait(5)
         port = self.ports[min(number, 3) - 1]
         item = dict(client_id=f"runtime-{number}", host="127.0.0.1", http_port=port,
-                    socks_port=port, auth_token=TOKEN)
+                    socks_port=0 if self.https_port else port, https_port=self.https_port, auth_token=TOKEN)
         self.created.append(item)
         return dict(item)
 
@@ -47,6 +56,7 @@ class RuntimeFixture:
         self.tmp = tempfile.TemporaryDirectory()
         self.manager = None
         self.writers = []
+        self.trust_cert = None
 
     async def _tracked(self, fn, reader, writer):
         task = asyncio.current_task()
@@ -144,7 +154,7 @@ class RuntimeFixture:
 
     async def probe(self, upstream):
         results = {}
-        for protocol in ("http", "socks"):
+        for protocol in upstream_protocols(upstream):
             writer = None
             try:
                 reader, writer = await open_tunnel(upstream, "127.0.0.1", self.target_port,
@@ -157,21 +167,30 @@ class RuntimeFixture:
                 results[protocol] = False
             finally:
                 await close_writer(writer)
-        return dict(ok=all(results.values()), http_ok=results["http"], socks_ok=results["socks"],
-                    exit_ip="127.0.0.1" if all(results.values()) else "", latency_ms=1,
-                    country_code="US", country_codes={"http": "US", "socks": "US"},
+        return dict(ok=bool(results.get("http")) and all(results.values()),
+                    http_ok=results.get("http"), socks_ok=results.get("socks"), https_ok=results.get("https"),
+                    exit_ip="127.0.0.1" if any(results.values()) else "", latency_ms=1,
+                    country_code="US", country_codes={key: "US" for key, ok in results.items() if ok},
                     country_source="loopback-fixture", city="Fixture City", region="Fixture Region")
 
-    async def start(self):
+    async def start(self, *, free=False):
         target = await asyncio.start_server(lambda r, w: self._tracked(self._target, r, w), "127.0.0.1", 0)
         self.servers.append(target)
         self.target_port = target.sockets[0].getsockname()[1]
         self.nodes = []
-        for _ in range(3):
+        pool_target = 1 if free else 3
+        for _ in range(pool_target):
             node = await asyncio.start_server(lambda r, w: self._tracked(self._upstream, r, w), "127.0.0.1", 0)
             self.nodes.append(node)
             self.servers.append(node)
-        self.account = FixtureAccount([node.sockets[0].getsockname()[1] for node in self.nodes])
+        https_port = None
+        if free:
+            context = get_ssl_context(state_dir=self.tmp.name)
+            self.trust_cert = str(Path(self.tmp.name) / "gateway_tls.crt")
+            tls = await asyncio.start_server(lambda r, w: self._tracked(self._upstream, r, w), "127.0.0.1", 0, ssl=context)
+            self.servers.append(tls)
+            https_port = tls.sockets[0].getsockname()[1]
+        self.account = FixtureAccount([node.sockets[0].getsockname()[1] for node in self.nodes], https_port)
         reservation = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
         port = reservation.sockets[0].getsockname()[1]
         reservation.close()
@@ -184,14 +203,17 @@ class RuntimeFixture:
         self.runtime = self.manager._gateways[row["id"]]
         self.port = port
         for _ in range(200):
-            if len(self.runtime.members) == 3:
+            if len(self.runtime.members) == pool_target:
                 break
             await asyncio.sleep(.01)
-        assert len(self.runtime.members) == 3
-        assert (await self.manager.list_gateways())[0]["pool_ready"] == 3
+        assert len(self.runtime.members) == pool_target
+        assert (await self.manager.list_gateways())[0]["pool_ready"] == pool_target
 
     async def connect(self, *, tls=False, socks=False):
-        context = ssl._create_unverified_context() if tls else None  # loopback certificate only
+        context = None
+        if tls:
+            context = (ssl.create_default_context(cafile=self.trust_cert) if self.trust_cert else
+                       ssl._create_unverified_context())  # Only the older loopback case omits verification.
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port, ssl=context)
         self.writers.append(writer)
         if socks:
@@ -264,6 +286,36 @@ class RuntimeFixture:
                 "fallback_seconds": [round(first_switch, 4), round(second_switch, 4)],
                 "slow_create_not_waited": True, "healthy_tunnel_preserved": True, "post_replayed": False}
 
+    async def run_free(self):
+        cert = str(Path(self.tmp.name) / "gateway_tls.crt")
+        with patch.dict(os.environ, {"SSL_CERT_FILE": cert}):
+            await self.start(free=True)
+            row = (await self.manager.list_gateways())[0]
+            assert (row["pool_ready"], row["pool_target"], row["pool_size"]) == (1, 1, 3)
+            assert row["supported_protocols"] == ["http", "https"] and row["exit_country_code"] == "US"
+            for tls in (False, True):
+                reader, writer = await self.connect(tls=tls)
+                writer.write(b"GET /ip HTTP/1.1\r\nHost: fixture\r\n\r\n")
+                await writer.drain()
+                response = await asyncio.wait_for(reader.read(), 2)
+                assert b"200 OK" in response and response.endswith(b"127.0.0.1")
+                await close_writer(writer)
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            self.writers.append(writer)
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            assert await reader.readexactly(2) == b"\x05\x00"
+            writer.write(b"\x05\x01\x00" + encode_address("127.0.0.1") + self.target_port.to_bytes(2, "big"))
+            await writer.drain()
+            assert (await reader.readexactly(10))[:2] == b"\x05\x01"
+            await close_writer(writer)
+            rotated = await self.manager.rotate_gateway(row["id"])
+            assert rotated["status"] == "running" and rotated["active_client_id"] == row["active_client_id"]
+            assert rotated["pool_error"] == "account_proxy_limit"
+            assert len(self.account.created) == 1 and not self.account.removed
+        return {"pool": "1/1", "http": True, "https_verified": True, "socks_unavailable": True,
+                "healthy_preserved_when_full": True}
+
     async def close(self):
         for writer in self.writers:
             await close_writer(writer)
@@ -288,7 +340,12 @@ async def main():
         result = await asyncio.wait_for(fixture.run(), 15)
     finally:
         await fixture.close()
-    print(json.dumps(result, ensure_ascii=False))
+    fixture = RuntimeFixture()
+    try:
+        free = await asyncio.wait_for(fixture.run_free(), 15)
+    finally:
+        await fixture.close()
+    print(json.dumps({"pro_pool": result, "free": free}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from core.config import ConfigError, DEFAULT_CONFIG, KEEP_SECRET, load_config, validate_config
@@ -161,6 +162,88 @@ class ConfigHotReloadTests(unittest.TestCase):
         self.assertEqual(self.app.web_password, "initial_password")
         self.assertEqual(self.app.client.api_key, "urn_initial_key")
         self.assertEqual(self.app.client.timeout, 25)
+
+    def test_account_change_invalidates_inventory_before_waiting_on_account_view(self):
+        order = []
+        self.manager.invalidate_proxy_capabilities = lambda: order.append("invalidate")
+
+        class AccountViewLock:
+            def __enter__(self):
+                order.append("account_view")
+
+            def __exit__(self, *args):
+                pass
+
+        self.app.account_lock = AccountViewLock()
+        self.app._apply_configuration({**self.initial_config, "api_key": "urn_fixture_changed"})
+        self.assertEqual(order, ["invalidate", "account_view"])
+
+    def test_file_reload_cannot_switch_credentials_while_account_owns_a_proxy(self):
+        self.manager.has_owned_clients = True
+        with self.assertRaises(ApiProblem) as exc:
+            self.app._apply_configuration({**self.initial_config, "api_key": "urn_fixture_changed"})
+        self.assertEqual(exc.exception.code, 409)
+        self.assertEqual(self.client.api_key, self.initial_config["api_key"])
+
+    def test_external_config_reload_serializes_with_account_switch(self):
+        self.app._last_loaded_revision = self.app.config_editor.read()[1]
+        self.config_file.write_text(json.dumps({**self.initial_config, "api_key": "urn_fixture_changed"}))
+        observed = []
+        apply = self.app._apply_configuration
+
+        def record(config):
+            observed.append((threading.current_thread(), self.app.updating_credentials))
+            apply(config)
+
+        self.app._apply_configuration = record
+        self.app.thread.start()
+        self.app.started = True
+        try:
+            self.app.updating_credentials = True
+            self.app.configuration()
+            self.assertEqual(self.client.api_key, self.initial_config["api_key"])
+            self.app.updating_credentials = False
+            self.app.configuration()
+            self.assertEqual(self.client.api_key, "urn_fixture_changed")
+            self.assertEqual(len(observed), 1)
+            self.assertIsNot(observed[0][0], self.app.thread)
+            self.assertTrue(observed[0][1])
+        finally:
+            self.app.started = False
+            self.app.loop.call_soon_threadsafe(self.app.loop.stop)
+            self.app.thread.join(2)
+            self.app.loop.close()
+
+    def test_blocked_account_lock_during_reload_does_not_stall_gateway_loop(self):
+        self.app._last_loaded_revision = self.app.config_editor.read()[1]
+        self.config_file.write_text(json.dumps({**self.initial_config, "api_key": "urn_fixture_changed"}))
+        self.manager.has_owned_clients = True
+        entered = threading.Event()
+        apply = self.app._apply_configuration
+
+        def record(config):
+            entered.set()
+            apply(config)
+
+        self.app._apply_configuration = record
+        self.app.thread.start()
+        self.app.started = True
+        worker = threading.Thread(target=self.app.configuration)
+        try:
+            with self.client._lock:
+                worker.start()
+                self.assertTrue(entered.wait(2))
+                pulse = asyncio.run_coroutine_threadsafe(asyncio.sleep(0, result="responsive"), self.app.loop)
+                self.assertEqual(pulse.result(timeout=1), "responsive")
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(self.client.api_key, self.initial_config["api_key"])
+        finally:
+            worker.join(2)
+            self.app.started = False
+            self.app.loop.call_soon_threadsafe(self.app.loop.stop)
+            self.app.thread.join(2)
+            self.app.loop.close()
 
     def test_literal_keep_secret_in_file_raises_clear_error(self):
         broken = {**DEFAULT_CONFIG, "api_key": KEEP_SECRET}

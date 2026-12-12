@@ -188,6 +188,10 @@ class ManagementApp:
                 self.account_cache = (now, value)
             return self.account_cache[1]
 
+    def _reset_account_cache(self):
+        with self.account_lock:
+            self.account_cache = (0, None)
+
     def settings(self):
         kind = next((k for k in CREDENTIAL_FIELDS if self.config.get(k)), "none")
         return dict(credential_type=kind, configured=kind != "none",
@@ -200,28 +204,36 @@ class ManagementApp:
                             allowed_hosts=self.config.get("allowed_hosts"))
 
     def _apply_configuration(self, candidate):
-        self.config.update(candidate)
-        auth = validate_config({k: self.config.get(k, DEFAULT_CONFIG[k])
-                                for k in ("web_username", "web_password")})
-        self.web_username = auth["web_username"]
-        self.web_password = auth["web_password"]
-        with self.client._lock:
-            self.client.api_key = (candidate.get("api_key", "") or "").strip()
-            self.client.jwt_token = (candidate.get("jwt_token", "") or "").strip()
-            self.client.seedphrase = (candidate.get("seedphrase", "") or "").strip()
-            self.client.auth_code = (candidate.get("auth_code", "") or "").strip()
-            self.client.email = (candidate.get("email", "") or "").strip()
-            self.client.password = (candidate.get("password", "") or "").strip()
-            self.client.api_base = candidate.get("api_base_url", "https://api.bringyour.com").rstrip("/")
-            self.client.timeout = candidate.get("timeout_seconds", 15)
-            self.client.jwt = None
-            self.client.jwt_payload = {}
-            self.client.network_info = {}
-            self.client.auth_method = "none"
-        with self.account_lock:
-            self.account_cache = (0, None)
+        client = self.client
+        with client._lock:
+            upstream_changed = any(candidate.get(key, DEFAULT_CONFIG[key]) != self.config.get(key, DEFAULT_CONFIG[key])
+                                   for key in (*CREDENTIAL_FIELDS, "api_base_url"))
+            if upstream_changed and self.manager.has_owned_clients:
+                raise ApiProblem(409, "旧连接回收或申请尚未完成，请稍后再试")
+            self.config.update(candidate)
+            auth = validate_config({k: self.config.get(k, DEFAULT_CONFIG[k])
+                                    for k in ("web_username", "web_password")})
+            self.web_username = auth["web_username"]
+            self.web_password = auth["web_password"]
+            self.manager.client = client
+            if upstream_changed:
+                client._capability_cache = None
+                if hasattr(self.manager, "invalidate_proxy_capabilities"):
+                    self.manager.invalidate_proxy_capabilities()
+            client.api_key = (candidate.get("api_key", "") or "").strip()
+            client.jwt_token = (candidate.get("jwt_token", "") or "").strip()
+            client.seedphrase = (candidate.get("seedphrase", "") or "").strip()
+            client.auth_code = (candidate.get("auth_code", "") or "").strip()
+            client.email = (candidate.get("email", "") or "").strip()
+            client.password = (candidate.get("password", "") or "").strip()
+            client.api_base = candidate.get("api_base_url", "https://api.bringyour.com").rstrip("/")
+            client.timeout = candidate.get("timeout_seconds", 15)
+            client.jwt = None
+            client.jwt_payload = {}
+            client.network_info = {}
+            client.auth_method = "none"
+        self._reset_account_cache()
         self.catalog = CountryCatalog(self.client)
-        self.manager.client = self.client
         if hasattr(self.manager, "_relay_factory"):
             tls_cfg = {
                 "state_dir": self.state_dir,
@@ -232,12 +244,29 @@ class ManagementApp:
             self.manager._relay_factory = lambda *a, **kw: _default_relay(
                 *a, **kw, tls_config={"state_dir": self.state_dir, **tls_cfg})
 
+    async def _reload_configuration(self):
+        # Apply the latest disk revision on the same loop as settings mutations.
+        snapshot = self.config_editor.read()
+        config, revision, _, _ = snapshot
+        if not (self.updating_credentials or self.gateway_operations) and revision != self._last_loaded_revision:
+            self.updating_credentials = True
+            try:
+                # The owning loop serializes mutations; a worker waits on URClient's I/O locks.
+                await asyncio.to_thread(self._apply_configuration, config)
+                self._last_loaded_revision = revision
+            finally:
+                self.updating_credentials = False
+        return snapshot
+
     def configuration(self, snapshot=None, *, reveal=False):
         config, revision, legacy, exists = snapshot or self.config_editor.read()
         if snapshot is None and self._last_loaded_revision and revision != self._last_loaded_revision:
             try:
-                self._apply_configuration(config)
-                self._last_loaded_revision = revision
+                if self.started:
+                    config, revision, legacy, exists = self.call(self._reload_configuration())
+                else:
+                    self._apply_configuration(config)
+                    self._last_loaded_revision = revision
             except Exception:
                 pass
         redacted = dict(config) if reveal else self.config_editor.redacted(config)
@@ -273,7 +302,7 @@ class ManagementApp:
                    for key in identity_fields):
                 await self._assert_account_idle()
             snapshot = self.config_editor.save(candidate, data["revision"])
-            self._apply_configuration(candidate)
+            await asyncio.to_thread(self._apply_configuration, candidate)
             self._last_loaded_revision = snapshot[1]
             return self.configuration(snapshot)
         finally:
@@ -352,7 +381,7 @@ class ManagementApp:
         self.client = candidate
         self.manager.client = candidate
         self.catalog = CountryCatalog(candidate)
-        self.account_cache = (0, None)
+        await asyncio.to_thread(self._reset_account_cache)
         return self.settings()
 
     async def validate_binding(self, data: dict, current: dict | None = None) -> None:

@@ -240,9 +240,33 @@ def main():
                 expect(page.locator('#gateway-dialog')).not_to_be_visible()
                 row=next(row for row in app.call(manager.list_gateways()) if row['name']=='City pool fixture')
                 assert (row['location_id'],row['country_code'],row['pool_size']) == ('us-city','US',1)
+
+                free = dict(row, id='free-fixture', name='Free fixture', status='degraded',
+                            pool_size=3, pool_ready=0, pool_target=1, pool_status='depleted', upstreams=[],
+                            last_error='account_proxy_limit', pool_error='', supported_protocols=[], exit_ip='',
+                            account_proxy_used=1, account_proxy_limit=1, account_external_proxies=1,
+                            next_create_at='2026-12-12T03:00:00Z')
+                page.route('**/api/gateways', lambda route: route.fulfill(json={'gateways': [free]}))
+                page.locator('#refresh-gateways').click()
+                free_card = page.locator('.gateway-card').filter(has=page.get_by_role('heading',name='Free fixture',exact=True))
+                expect(free_card.get_by_text('上游可用 0/1（配置 3）', exact=False)).to_be_visible()
+                expect(free_card.get_by_text('官方名额 1/1 · 外部代理占用 1 条', exact=True)).to_be_visible()
+                expect(free_card.get_by_text('官方代理名额已满', exact=True)).to_be_visible()
+                expect(free_card.get_by_text('最早重试', exact=False)).to_be_visible()
+                expect(free_card.locator('.address-row')).to_have_count(0)
+
+                free.update(status='running', pool_ready=1, pool_status='ready', last_error='',
+                            supported_protocols=['http','https'], next_create_at=None, account_external_proxies=0,
+                            exit_ip='203.0.113.10')
+                page.locator('#refresh-gateways').click()
+                expect(free_card.get_by_text('上游可用 1/1（配置 3）', exact=False)).to_be_visible()
+                expect(free_card.get_by_role('button',name='复制 Free fixture 的 HTTP 地址',exact=True)).to_be_visible()
+                expect(free_card.get_by_role('button',name='复制 Free fixture 的 HTTPS 地址',exact=True)).to_be_visible()
+                expect(free_card.get_by_role('button',name='复制 Free fixture 的 SOCKS5 地址',exact=True)).to_have_count(0)
+                expect(free_card.get_by_text('当前上游未提供 SOCKS5。', exact=True)).to_be_visible()
                 assert not errors, errors
                 browser.close()
-            print('PASS: pool-size default/edit, exact city/region, country/parent filtering, empty/stale/failure UI, pool telemetry')
+            print('PASS: pool-size default/edit, exact city/region, country/parent filtering, empty/stale/failure UI, pool telemetry, Free quota and protocol display')
         finally:
             web_server._validate=original_validate
             server.shutdown();server.server_close();thread.join(5);app.close()

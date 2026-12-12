@@ -67,11 +67,19 @@ class CapabilityTests(unittest.TestCase):
         calls = []
         def request(path, **kw):
             calls.append(path)
-            return {'active_transfer_balances': [{'pro': True, 'start_time': '2026-01-01T00:00:00Z', 'end_time': '2099-01-01T00:00:00Z'}]}
+            return {'plan_label': 'Pro', 'active_transfer_balances': [{'pro': True, 'start_time': '2026-01-01T00:00:00Z', 'end_time': '2099-01-01T00:00:00Z'}]}
         client._request = request
         self.assertTrue(client.get_proxy_capabilities()['is_pro'])
-        self.assertEqual(client.get_proxy_capabilities()['active_limit'], 1000)
+        self.assertEqual(client.get_proxy_capabilities()['active_limit'], 20)
         self.assertEqual(calls, ['/subscription/balance'])
+
+    def test_founder_limit_is_not_inferred_from_normal_pro_cap(self):
+        client = URClient()
+        client._request = lambda *a, **kw: {'plan_label': 'Pro (Founder)', 'active_transfer_balances': []}
+        caps = client.get_proxy_capabilities()
+        self.assertTrue(caps['is_pro'])
+        self.assertEqual(caps['plan'], 'pro_founder')
+        self.assertIsNone(caps['active_limit'])
 
     def test_expired_pro_and_unverified_jwt_do_not_enable_pro(self):
         client = URClient()

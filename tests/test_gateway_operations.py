@@ -14,7 +14,8 @@ class TestGatewayOperations(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.client = URClient(api_base='http://127.0.0.1:9999')
         self.client.create_proxy = lambda **kw: {'client_id': 'c_' + kw.get('gateway_id', 'x'), 'host': '127.0.0.1', 'port': 9999}
-        self.client.get_proxy_capabilities = lambda **kw: {'active_limit': 100, 'creates_per_minute': 100, 'known': False}
+        self.client.get_proxy_capabilities = lambda **kw: {'active_limit': 100, 'creates_per_minute': 100, 'known': True}
+        self.client.list_proxy_ids = lambda: []
         self.client.delete_proxy = lambda **kw: True
         self.client.remove_proxy = lambda cid: {'ok': True}
         self.mgr = GatewayManager(self.client, self.tmp + '/gateways.json', probe=fake_probe)
@@ -123,7 +124,8 @@ class TestWebAppGatewayEndpoints(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.client = URClient(api_base='http://127.0.0.1:9999')
         self.client.create_proxy = lambda **kw: {'client_id': 'c1', 'host': '127.0.0.1', 'port': 9999}
-        self.client.get_proxy_capabilities = lambda **kw: {'active_limit': 100, 'creates_per_minute': 100, 'known': False}
+        self.client.get_proxy_capabilities = lambda **kw: {'active_limit': 100, 'creates_per_minute': 100, 'known': True}
+        self.client.list_proxy_ids = lambda: []
         self.client.delete_proxy = lambda **kw: True
         self.client.remove_proxy = lambda cid: {'ok': True}
         self.app = ManagementApp({'web_username': 'admin', 'web_password': 'password123'}, client=self.client, state_dir=self.tmp)

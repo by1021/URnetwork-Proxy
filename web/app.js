@@ -3,7 +3,7 @@
   'use strict';
 
   // Keep the entry URL's version in index.html in sync when releasing UI fixes.
-  const UI_VERSION = '20261108.6';
+  const UI_VERSION = '20261211.1';
   const POLL_MS = 5000;
   const ACCOUNT_MS = 60000;
   const COUNTRIES_MS = 300000;
@@ -29,7 +29,11 @@
     deleted: '网关已删除', updated: '网关设置已更新', network_offline: '网络离线，等待恢复',
     operation_failed: '操作失败，请稍后重试', local_bind_failed: '本地端口绑定失败，请检查占用',
     local_tls_failed: 'HTTPS 证书准备失败，请检查证书和私钥路径，或安装 OpenSSL',
-    creation_backoff: '创建已退避，等待重试', owned_cleanup_pending: '旧代理资源正在回收',
+    creation_backoff: '等待创建重试', owned_cleanup_pending: '旧代理资源正在回收',
+    account_proxy_limit: '官方代理名额已满', client_limit_exceeded: '官方拒绝创建：账号额度受限',
+    account_proxy_inventory_unavailable: '官方套餐或代理清单暂未确认，暂停新建',
+    account_creation_limit: '已达账号创建频率上限', rate_limited: '官方限制创建频率',
+    pool_member_ready: '备用上游已就绪',
     hourly_creation_limit: '已达每小时创建上限', remote_create_failed: '远端代理创建失败',
     invalid_create_response: '远端创建响应无效', duplicate_client_id: '远端返回重复的代理标识',
     candidate_probe_failed: '候选代理检查失败', upstream_probe_failed: '上游健康检查失败',
@@ -139,6 +143,18 @@
     const match = /^([a-z_]+?)(?:_http_(\d{3}))?$/.exec(text);
     if (!match || !Object.hasOwn(eventMessages, match[1])) return text;
     return eventMessages[match[1]] + (match[2] ? `（HTTP ${match[2]}）` : '');
+  }
+
+  function probeErrorText(errors) {
+    const protocols = { http: 'HTTP', https: 'HTTPS', socks: 'SOCKS5', check: '探针' };
+    const stages = { availability: '协议可用性', dial: '连接上游', auth: '代理鉴权', connect: 'CONNECT',
+      proxy_tls: '代理 TLS', target_tls: '目标 TLS', response: 'IP 响应', budget: '总时限', probe: '探针结果' };
+    return Object.entries(errors || {}).filter(([key, value]) => Object.hasOwn(protocols, key) && typeof value === 'string')
+      .map(([key, value]) => {
+        const [stage, code] = value.split(':');
+        const reason = code === 'TimeoutError' ? '超时' : code === 'SSLCertVerificationError' ? '证书校验失败' : safeMessage(code);
+        return `${protocols[key]} / ${stages[stage] || '检查'} / ${reason}`;
+      }).join('；');
   }
 
   function toast(text) {
@@ -531,10 +547,25 @@
 
   function gatewayPool(gateway) {
     const container = node('div', 'gateway-pool');
-    const ready = gateway.pool_ready ?? (gateway.exit_ip ? 1 : 0), target = gateway.pool_size ?? 3;
+    const ready = gateway.pool_ready ?? (gateway.exit_ip ? 1 : 0), configured = gateway.pool_size ?? 3;
+    const target = gateway.pool_target ?? configured;
     const labels = { ready: '就绪', filling: '补充中', depleted: '暂无可用上游', stopped: '已停止' };
-    container.append(node('p', 'gateway-pool-summary', `上游可用 ${ready}/${target} · ${labels[gateway.pool_status] || '等待状态'}`));
-    if (gateway.pool_error) container.append(node('p', 'notice warning', `补池：${eventMessage(gateway.pool_error)}`));
+    const configHint = target !== configured ? `（配置 ${configured}）` : '';
+    container.append(node('p', 'gateway-pool-summary', `上游可用 ${ready}/${target}${configHint} · ${labels[gateway.pool_status] || '等待状态'}`));
+    if (gateway.account_proxy_used != null) {
+      const external = gateway.account_external_proxies > 0 ? ` · 外部代理占用 ${gateway.account_external_proxies} 条` : '';
+      const quota = gateway.account_proxy_limit == null ? `已占 ${gateway.account_proxy_used} 条（上限以官方为准）`
+        : `${gateway.account_proxy_used}/${gateway.account_proxy_limit}`;
+      container.append(node('p', 'field-hint', `官方名额 ${quota}${external}`));
+    }
+    if (gateway.pool_error && gateway.pool_error !== gateway.last_error) {
+      container.append(node('p', 'notice warning', `补池：${eventMessage(gateway.pool_error)}`));
+    }
+    if (gateway.next_create_at) container.append(node('p', 'field-hint', `最早重试 ${dateText(gateway.next_create_at)}`));
+    if ([gateway.last_error, gateway.pool_error].some((error) => /_probe_failed$/.test(error || ''))) {
+      const detail = probeErrorText(gateway.probe_errors);
+      if (detail) container.append(node('p', 'field-hint', detail));
+    }
     if (Array.isArray(gateway.upstreams) && gateway.upstreams.length) {
       const details = node('details', 'gateway-upstreams'), list = node('ul', 'gateway-upstream-list');
       details.append(node('summary', '', '主备线路详情'));
@@ -575,7 +606,9 @@
     const bindHost = gateway.host === '::1' ? '[::1]' : gateway.host;
     const hasAuth = Boolean(gateway.username && gateway.password);
     const authPrefix = hasAuth ? `${encodeURIComponent(gateway.username)}:${encodeURIComponent(gateway.password)}@` : '';
+    const protocols = new Set(gateway.supported_protocols ?? ['http', 'https', 'socks5']);
     for (const [label, protocol] of [['HTTP', 'http'], ['HTTPS', 'https'], ['SOCKS5', 'socks5']]) {
+      if (!protocols.has(protocol)) continue;
       const address = `${protocol}://${authPrefix}${host}:${gateway.port}`;
       const row = node('button', 'address-row'); row.type = 'button'; row.title = address;
       row.dataset.action = `copy-${protocol}`;
@@ -584,7 +617,9 @@
       const hint = node('span', 'copy-button', '复制'); hint.setAttribute('aria-hidden', 'true');
       row.append(node('span', 'address-kind', label), node('code', '', address), hint); container.append(row);
     }
-    container.append(node('p', 'field-hint', 'HTTPS 为到代理的 TLS 加密；自签名证书需导入信任，远程访问请配置匹配主机名的证书。'));
+    if (protocols.has('https')) container.append(node('p', 'field-hint', 'HTTPS 为到代理的 TLS 加密；自签名证书需导入信任，远程访问请配置匹配主机名的证书。'));
+    if (!protocols.size) container.append(node('p', 'field-hint', '当前暂无已验证的代理地址。'));
+    else if (!protocols.has('socks5')) container.append(node('p', 'field-hint', '当前上游未提供 SOCKS5。'));
     if (hasAuth) {
       container.append(node('p', 'field-hint', '已启用代理认证'));
     }
@@ -675,13 +710,13 @@
       const res = await api(`/api/gateways/${encodeURIComponent(id)}/${action}`, 'POST', {});
       await refreshAfterMutation(); loadEvents();
       if (state.authenticated) {
-        if (res?.last_error) {
-          toast(eventMessage(res.last_error));
-        } else if (action === 'rotate' && res && res.exit_ip) {
-          toast(`换线完成！当前出口 IP: ${res.exit_ip}${res.isp ? ' (' + res.isp + ')' : ''}`);
-        } else {
-          toast({ start: '启动请求已完成', stop: '停止请求已完成', rotate: '换线成功，已切换至新出口 IP', check: '健康检查已完成' }[action]);
-        }
+        const unchanged = action === 'rotate' && res?.active_client_id === gateway.active_client_id;
+        const reason = res?.last_error || (unchanged ? res?.pool_error : '');
+        if (reason) toast(eventMessage(reason));
+        else if (action === 'rotate') {
+          if (unchanged || !res?.exit_ip) toast('本次未切换出口');
+          else toast(`换线完成！当前出口 IP: ${res.exit_ip}${res.isp ? ' (' + res.isp + ')' : ''}`);
+        } else toast({ start: '启动请求已完成', stop: '停止请求已完成', check: '健康检查已完成' }[action]);
       }
     } catch (error) {
       if (!isCancelled(error) && state.authenticated) state.errors.set(id, error.message);
@@ -1324,7 +1359,10 @@
     const details = node('div', 'event-details');
     const name = gatewayNames.get(String(event.gateway_id));
     details.append(node('span', '', name || (event.gateway_id ? `网关 ${event.gateway_id}` : '系统')), node('time', '', dateText(event.time)));
-    body.append(node('p', 'event-message', eventMessage(event.message)), details);
+    body.append(node('p', 'event-message', eventMessage(event.message)));
+    const probeDetail = probeErrorText(event.probe_errors);
+    if (probeDetail) body.append(node('p', 'field-hint', probeDetail));
+    body.append(details);
     const tone = ['info', 'warning', 'error'].includes(level) ? level : 'info';
     row.append(node('span', `event-marker ${tone}`), body, node('span', 'event-level', { info: '信息', warning: '警告', error: '错误' }[level] || level || '信息'));
     return row;
