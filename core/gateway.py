@@ -302,9 +302,9 @@ class GatewayManager:
         next_create = max(g.next_create, self._global_next_create) - self._clock()
         retry_at = (datetime.fromtimestamp(round(time.time() + next_create), timezone.utc).isoformat()
                     if g.wanted and ready < target and next_create > 0 else None)
-        # HTTPS on the local TLS listener can use a verified upstream HTTP leg.
+        # Local HTTPS and SOCKS5 can both use a verified upstream HTTP leg.
         offered = {key for upstream in self._ordered_upstreams(g) for key in upstream_protocols(upstream)} if g.relay else set()
-        local_protocols = (["http", "https"] if "http" in offered else []) + (["socks5"] if "socks" in offered else [])
+        local_protocols = (["http", "https"] if "http" in offered else []) + (["socks5"] if offered & {"socks", "http"} else [])
         active_id = g.upstream.get("client_id", "") if g.upstream else ""
         rows = [dict(client_id=cid, status="active" if cid == active_id and member.state == "ready" else member.state,
                      exit_ip=member.result.get("exit_ip", ""), latency_ms=member.result.get("latency_ms", 0),

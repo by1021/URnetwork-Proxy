@@ -128,7 +128,7 @@ class ProtocolProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['probe_errors'], {'http': 'dial:TimeoutError'})
         self.assertNotIn('fixture-private-message', repr(result))
 
-    async def test_socks_skips_incompatible_relays_before_candidate_limit(self):
+    async def test_socks_prefers_native_before_candidate_limit_and_falls_back_to_http(self):
         rows = [{'client_id': str(i), 'http_port': 18080, 'socks_port': 0} for i in range(3)]
         rows.append({'client_id': 'supports-socks', 'http_port': 18080, 'socks_port': 11080})
         relay = MixedProxyServer('127.0.0.1', 0, lambda: rows[0], get_candidates=lambda: rows)
@@ -136,7 +136,13 @@ class ProtocolProbeTests(unittest.IsolatedAsyncioTestCase):
             selected, _, _ = await relay._connect_candidates('target.example.test', 443, socks=True)
             self.assertEqual(selected['client_id'], 'supports-socks')
             self.assertEqual(dial.await_count, 1)
+            self.assertEqual(dial.await_args.kwargs['protocol'], 'socks')
             rows.pop()
+            dial.reset_mock()
+            selected, _, _ = await relay._connect_candidates('target.example.test', 443, socks=True)
+            self.assertEqual(selected['client_id'], '0')
+            self.assertEqual(dial.await_args.kwargs['protocol'], 'http')
+            rows[:] = [{'client_id': 'no-ports'}]
             dial.reset_mock()
             with self.assertRaises(ProxyError):
                 await relay._connect_candidates('target.example.test', 443, socks=True)
@@ -302,7 +308,7 @@ class FreeGatewayTests(unittest.IsolatedAsyncioTestCase):
         row = await self.create()
         gid = row['id']
         self.assertEqual((row['pool_status'], row['pool_ready'], row['pool_target']), ('ready', 1, 1))
-        self.assertEqual(row['supported_protocols'], ['http', 'https'])
+        self.assertEqual(row['supported_protocols'], ['http', 'https', 'socks5'])
         self.assertIsNone(self.manager._gateways[gid].filler)
         unchanged = await self.manager.rotate_gateway(gid)
         self.assertEqual(unchanged['active_client_id'], row['active_client_id'])

@@ -619,7 +619,6 @@
     }
     if (protocols.has('https')) container.append(node('p', 'field-hint', 'HTTPS 为到代理的 TLS 加密；自签名证书需导入信任，远程访问请配置匹配主机名的证书。'));
     if (!protocols.size) container.append(node('p', 'field-hint', '当前暂无已验证的代理地址。'));
-    else if (!protocols.has('socks5')) container.append(node('p', 'field-hint', '当前上游未提供 SOCKS5。'));
     if (hasAuth) {
       container.append(node('p', 'field-hint', '已启用代理认证'));
     }

@@ -292,7 +292,7 @@ class RuntimeFixture:
             await self.start(free=True)
             row = (await self.manager.list_gateways())[0]
             assert (row["pool_ready"], row["pool_target"], row["pool_size"]) == (1, 1, 3)
-            assert row["supported_protocols"] == ["http", "https"] and row["exit_country_code"] == "US"
+            assert row["supported_protocols"] == ["http", "https", "socks5"] and row["exit_country_code"] == "US"
             for tls in (False, True):
                 reader, writer = await self.connect(tls=tls)
                 writer.write(b"GET /ip HTTP/1.1\r\nHost: fixture\r\n\r\n")
@@ -307,13 +307,17 @@ class RuntimeFixture:
             assert await reader.readexactly(2) == b"\x05\x00"
             writer.write(b"\x05\x01\x00" + encode_address("127.0.0.1") + self.target_port.to_bytes(2, "big"))
             await writer.drain()
-            assert (await reader.readexactly(10))[:2] == b"\x05\x01"
+            assert (await asyncio.wait_for(reader.readexactly(10), 2))[:2] == b"\x05\x00"
+            writer.write(b"GET /ip HTTP/1.1\r\nHost: fixture\r\n\r\n")
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), 2)
+            assert b"200 OK" in response and response.endswith(b"127.0.0.1")
             await close_writer(writer)
             rotated = await self.manager.rotate_gateway(row["id"])
             assert rotated["status"] == "running" and rotated["active_client_id"] == row["active_client_id"]
             assert rotated["pool_error"] == "account_proxy_limit"
             assert len(self.account.created) == 1 and not self.account.removed
-        return {"pool": "1/1", "http": True, "https_verified": True, "socks_unavailable": True,
+        return {"pool": "1/1", "http": True, "https_verified": True, "socks5_via_http_connect": True,
                 "healthy_preserved_when_full": True}
 
     async def close(self):

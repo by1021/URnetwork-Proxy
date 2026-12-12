@@ -138,12 +138,16 @@ class MixedProxyServer:
             raise ProxyError("Gateway has no healthy upstream")
         return dict(upstream)
 
-    def _candidates(self, port_field):
+    def _candidates(self, *, socks=False):
         """Snapshot candidate ordering once per connection, bounded and ID-deduplicated."""
         values = self.get_candidates() if self.get_candidates else [self._upstream()]
+        if socks:
+            # Keep pool order within each group, preferring native SOCKS5.
+            values = sorted(values, key=lambda upstream: not valid_proxy_port(upstream.get('socks_port')))
         candidates, seen = [], set()
         for upstream in values:
-            if not valid_proxy_port(upstream.get(port_field)):
+            native_socks = socks and valid_proxy_port(upstream.get('socks_port'))
+            if not native_socks and not valid_proxy_port(upstream.get('http_port')):
                 continue
             cid = upstream.get('client_id')
             if cid in seen:
@@ -172,7 +176,7 @@ class MixedProxyServer:
         """Only connect/handshake is retried: no business bytes or success reply sent yet."""
         deadline = asyncio.get_running_loop().time() + min(self.timeout, self.connect_timeout * CONNECT_ATTEMPTS)
         last_error = ProxyError('Gateway has no healthy upstream for this protocol')
-        for upstream in self._candidates('socks_port' if socks else 'http_port'):
+        for upstream in self._candidates(socks=socks):
             if not self._candidate_current(upstream):
                 continue
             self.task_upstreams[asyncio.current_task()] = upstream.get("client_id")
@@ -181,7 +185,10 @@ class MixedProxyServer:
                 break
             try:
                 if host is not None:
-                    protocol = 'socks' if socks else ('https' if tls and valid_proxy_port(upstream.get('https_port')) else 'http')
+                    if socks and valid_proxy_port(upstream.get('socks_port')):
+                        protocol = 'socks'
+                    else:
+                        protocol = 'https' if tls and valid_proxy_port(upstream.get('https_port')) else 'http'
                     remote_r, remote_w = await open_tunnel(upstream, host, port, protocol=protocol, timeout=remaining)
                 else:
                     context = ssl.create_default_context() if tls and valid_proxy_port(upstream.get('https_port')) else None
@@ -239,7 +246,7 @@ class MixedProxyServer:
             return
         remote_w = None
         try:
-            # Keep native SOCKS TCP half-close semantics; TLS cannot write_eof().
+            # Native SOCKS and plain HTTP CONNECT both preserve TCP half-close.
             upstream, remote_r, remote_w = await self._connect_candidates(*dest, socks=True)
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
             writer.write(b"\x05\x01\x00\x01" + b"\0" * 6)

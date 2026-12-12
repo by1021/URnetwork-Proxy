@@ -256,14 +256,13 @@ def main():
                 expect(free_card.locator('.address-row')).to_have_count(0)
 
                 free.update(status='running', pool_ready=1, pool_status='ready', last_error='',
-                            supported_protocols=['http','https'], next_create_at=None, account_external_proxies=0,
+                            supported_protocols=['http','https','socks5'], next_create_at=None, account_external_proxies=0,
                             exit_ip='203.0.113.10')
                 page.locator('#refresh-gateways').click()
                 expect(free_card.get_by_text('上游可用 1/1（配置 3）', exact=False)).to_be_visible()
                 expect(free_card.get_by_role('button',name='复制 Free fixture 的 HTTP 地址',exact=True)).to_be_visible()
                 expect(free_card.get_by_role('button',name='复制 Free fixture 的 HTTPS 地址',exact=True)).to_be_visible()
-                expect(free_card.get_by_role('button',name='复制 Free fixture 的 SOCKS5 地址',exact=True)).to_have_count(0)
-                expect(free_card.get_by_text('当前上游未提供 SOCKS5。', exact=True)).to_be_visible()
+                expect(free_card.get_by_role('button',name='复制 Free fixture 的 SOCKS5 地址',exact=True)).to_be_visible()
                 assert not errors, errors
                 browser.close()
             print('PASS: pool-size default/edit, exact city/region, country/parent filtering, empty/stale/failure UI, pool telemetry, Free quota and protocol display')
