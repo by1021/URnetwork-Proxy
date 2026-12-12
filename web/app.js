@@ -3,7 +3,7 @@
   'use strict';
 
   // Keep the entry URL's version in index.html in sync when releasing UI fixes.
-  const UI_VERSION = '20261211.1';
+  const UI_VERSION = '20261212.2';
   const POLL_MS = 5000;
   const ACCOUNT_MS = 60000;
   const COUNTRIES_MS = 300000;
@@ -17,7 +17,7 @@
     loads: new Map(), controllers: new Set(), timers: [], pending: new Set(),
     errors: new Map(), editing: null, deleting: null, gatewayRender: '',
     savingGateway: false, savingSettings: false, loggingIn: false, view: 'gateways',
-    configSnapshot: null, configDraft: {}, configMode: 'form', configDirty: false, configLoading: false, configRevealed: false,
+    configSnapshot: null, configDraft: {}, configMode: 'form', configDirty: false, configLoading: false,
     gatewayCards: new Map(), eventRows: new Map(), recentRows: new Map(), frames: new Map(),
     refreshed: new Map(), eventOptionsRender: '', rawCountries: [], countrySorts: new Map(),
     countrySnapshot: '', countryRender: '', countryOptionsRender: '',
@@ -1139,46 +1139,16 @@
     return [title, remaining, progress, values, details];
   }
 
-  // Configuration drafts stay in memory; the server never returns existing secrets.
+  // Credential values are loaded only for the authenticated configuration editor.
   function configInputs() { return [...document.querySelectorAll('[data-config-field]')]; }
 
-  const SECRET_FIELDS = ['web_password', 'api_key', 'jwt_token', 'seedphrase', 'auth_code', 'email', 'password', 'ipinfo_token'];
-
   function writeConfigForm() {
-    configInputs().forEach((input) => {
-      const field = input.dataset.configField;
-      const rawVal = state.configDraft[field];
-      if (SECRET_FIELDS.includes(field)) {
-        if (rawVal === '__KEEP_EXISTING__' || (state.configSnapshot && state.configSnapshot.config && state.configSnapshot.config[field] === '__KEEP_EXISTING__')) {
-          input.value = '';
-          input.dataset.hasSaved = 'true';
-          input.placeholder = field === 'web_password' ? '•••••••• (已保存，留空保持原密码)' : '•••••••• (已配置，留空保持原值)';
-        } else {
-          input.value = rawVal ?? '';
-          input.dataset.hasSaved = (rawVal && rawVal !== '') ? 'true' : 'false';
-          input.placeholder = '未配置';
-        }
-      } else {
-        input.value = rawVal ?? '';
-      }
-    });
+    configInputs().forEach((input) => { input.value = state.configDraft[input.dataset.configField] ?? ''; });
   }
 
   function collectConfigForm() {
-    const draft = {};
-    configInputs().forEach((input) => {
-      const key = input.dataset.configField;
-      if (SECRET_FIELDS.includes(key)) {
-        if (input.value === '' && input.dataset.hasSaved === 'true') {
-          draft[key] = '__KEEP_EXISTING__';
-        } else {
-          draft[key] = input.value;
-        }
-      } else {
-        draft[key] = input.type === 'number' && input.value !== '' ? Number(input.value) : input.value;
-      }
-    });
-    return draft;
+    return Object.fromEntries(configInputs().map((input) => [input.dataset.configField,
+      input.type === 'number' && input.value !== '' ? Number(input.value) : input.value]));
   }
 
   function configLines() { $('config-line-count').textContent = `${$('config-source').value.split('\n').length} 行`; }
@@ -1193,45 +1163,6 @@
     $('config-visual').hidden = mode !== 'form';
     $('config-code').hidden = mode !== 'source';
     configLines();
-  }
-
-  
-  function setupSecretToggles() {
-    document.querySelectorAll('.toggle-secret-btn').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const targetId = btn.dataset.target;
-        const input = $(targetId);
-        if (!input) return;
-        const eye = btn.querySelector('.icon-eye');
-        const eyeOff = btn.querySelector('.icon-eye-off');
-        if (input.type === 'text') {
-          input.type = 'password';
-          if (eye) eye.hidden = false;
-          if (eyeOff) eyeOff.hidden = true;
-        } else {
-          if (!input.value && input.dataset.hasSaved === 'true') {
-            const field = input.dataset.configField;
-            try {
-              btn.disabled = true;
-              const res = await api(`/api/config/reveal?field=${encodeURIComponent(field)}`);
-              input.value = res.value || '';
-              if (res.value) {
-                toast('已显示保存的内容');
-              } else {
-                toast('该字段暂无已保存内容');
-              }
-            } catch (err) {
-              toast('获取内容失败: ' + err.message);
-            } finally {
-              btn.disabled = false;
-            }
-          }
-          input.type = 'text';
-          if (eye) eye.hidden = true;
-          if (eyeOff) eyeOff.hidden = false;
-        }
-      });
-    });
   }
 
   function acceptConfiguration(data) {
@@ -1263,7 +1194,7 @@
     return loadSection('settings', 'refresh-settings', 'settings-load-error', async () => {
       state.configLoading = true; updateCredentialLock();
       try {
-        acceptConfiguration(await api('/api/config'));
+        acceptConfiguration(await api('/api/config?reveal=1'));
         message('settings-load-error', ''); message('settings-error', ''); message('settings-success', '');
       } finally { state.configLoading = false; updateCredentialLock(); }
     });
@@ -1275,7 +1206,6 @@
     ['settings-save', 'config-tab-form', 'config-tab-source', 'config-discard'].forEach((id) => { $(id).disabled = locked; });
     $('refresh-settings').disabled = state.savingSettings || state.configLoading;
     $('credential-lock').textContent = '账号池保存即生效；删除或替换账号可能断开该账号的线路。切换旧版单账号凭据或 API 地址前须先回收网关。';
-    $('config-reveal-toggle').disabled = locked || state.configDirty;
     $('config-dirty').textContent = state.savingSettings ? '正在处理…' : state.configLoading ? '正在读取…' : !state.settingsReady ? '等待读取' : state.configDirty ? '有未保存修改' : '已与文件同步';
     $('config-dirty').className = `badge ${state.configDirty ? 'warning' : state.settingsReady ? 'good' : 'neutral'}`;
   }
@@ -1321,7 +1251,7 @@
     $('settings-save').textContent = '正在保存…';
     message('settings-error', ''); message('settings-success', '');
     try {
-      const result = await api('/api/config', 'PUT', payload);
+      const result = await api('/api/config?reveal=1', 'PUT', payload);
       acceptConfiguration(result);
       loadAccount();
       loadGateways();
@@ -1565,25 +1495,6 @@
     $('confirm-delete').addEventListener('click', deleteGateway);
     $('copy-close').addEventListener('click', () => $('copy-dialog').close());
     $('settings-form').addEventListener('submit', saveSettings);
-    setupSecretToggles();
-    $('config-reveal-toggle')?.addEventListener('click', async () => {
-      if (state.savingSettings || !state.settingsReady) return;
-      state.configRevealed = !state.configRevealed;
-      $('config-reveal-toggle').textContent = state.configRevealed ? '隐藏其他凭据' : '显示其他凭据';
-      try {
-        state.configLoading = true;
-        updateCredentialLock();
-        const data = await api(`/api/config${state.configRevealed ? '?reveal=1' : ''}`);
-        $('config-source').value = data.source;
-        configLines();
-        toast(state.configRevealed ? '已显示明文凭据' : '已恢复脱敏展示');
-      } catch (err) {
-        toast('切换显示失败: ' + err.message);
-      } finally {
-        state.configLoading = false;
-        updateCredentialLock();
-      }
-    });
     document.addEventListener('visibilitychange', syncVisible);
   }
 

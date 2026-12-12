@@ -357,7 +357,7 @@ class ManagementApp:
             if stored.get("owned_clients") or stored.get("owned"):
                 raise ApiProblem(409, "旧连接回收尚未完成，请稍后再试")
 
-    async def update_configuration(self, data):
+    async def update_configuration(self, data, *, reveal=False):
         if self.updating_credentials or self.gateway_operations:
             raise ApiProblem(409, "网关或配置操作正在进行，请稍后再试")
         self.updating_credentials = True
@@ -365,7 +365,7 @@ class ManagementApp:
             candidate = self.config_editor.candidate(data)
             snapshot = await self._commit_configuration(candidate, data['revision'])
             self._last_loaded_revision = snapshot[1]
-            return self.configuration(snapshot)
+            return self.configuration(snapshot, reveal=reveal)
         finally:
             self.updating_credentials = False
 
@@ -553,12 +553,11 @@ class ManagementApp:
 
     def dispatch(self, method, path, query, data):
         if path == "/api/config":
+            reveal = parse_qs(query).get("reveal", ["0"])[0] in ("1", "true")
             if method == "GET":
-                params = parse_qs(query)
-                reveal = params.get("reveal", ["0"])[0] in ("1", "true")
                 return self.configuration(reveal=reveal)
             if method == "PUT":
-                return self.call(self.update_configuration(data))
+                return self.call(self.update_configuration(data, reveal=reveal))
         if path == "/api/config/reveal" and method == "GET":
             params = parse_qs(query)
             field = params.get("field", [""])[0]
