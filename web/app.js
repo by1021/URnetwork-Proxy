@@ -1390,6 +1390,10 @@
 
   function openCleanDialog() {
     if ($('clean-status')) $('clean-status').hidden = true;
+    $('clean-error').hidden = true;
+    const ports = state.gateways.filter(g => g.enabled).map(g => g.port);
+    $('clean-gateways').hidden = !ports.length;
+    $('clean-gateways').textContent = '当前启用的网关端口 ' + ports.join('、');
     $('clean-confirm-dialog').showModal();
   }
 
@@ -1408,20 +1412,28 @@
     if (settingsBtn) settingsBtn.disabled = true;
 
     try {
-      const res = await api('/api/proxies/clean', 'POST', {});
-      $('clean-confirm-dialog').close();
-      const count = res.proxies_removed ?? 0;
-      const resetText = res.clients_reset ? '客户端已重置' : '客户端未重置';
-      toast(`已清理 ${count} 个代理；${resetText}`);
+      $('clean-error').hidden = true;
+      const res = await api('/api/proxies/clean', 'POST', {stop_gateways: true});
+      const failures = res.accounts.filter(row => row.remaining !== 0);
+      const details = failures.map(row => row.name + (row.remaining === null ? ' 清单核验失败' : ' 仍有 ' + row.remaining + ' 个代理'));
+      const msg = '已停用 ' + res.gateways_stopped + ' 个网关，' + (res.ok
+        ? res.accounts.length + ' 个账号的代理均已清空'
+        : '部分账号未清空或未核实。' + details.join('，'));
+      if (res.ok) $('clean-confirm-dialog').close();
+      $('clean-error').hidden = res.ok;
+      $('clean-error').textContent = msg;
+      toast(msg);
       if ($('clean-status')) {
         $('clean-status').hidden = false;
-        $('clean-status').className = 'notice positive';
-        $('clean-status').textContent = `已清理 ${count} 个代理；${resetText}。`;
+        $('clean-status').className = res.ok ? 'notice positive' : 'notice error';
+        $('clean-status').textContent = msg;
       }
       loadAccount().catch(() => {});
       loadGateways().catch(() => {});
     } catch (err) {
       const msg = err.message || '清理异常';
+      $('clean-error').hidden = false;
+      $('clean-error').textContent = msg;
       toast(`清理失败: ${msg}`);
       if ($('clean-status')) {
         $('clean-status').hidden = false;

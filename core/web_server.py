@@ -378,25 +378,43 @@ class ManagementApp:
             candidate[key] = submitted.get(key, "")
         return {"config": candidate, "source": json.dumps(candidate, ensure_ascii=False, indent=2)}
 
-    def clean_proxies(self):
-        if isinstance(self.client, AccountPool):
-            raise ApiProblem(409, "账号池模式请通过网关管理回收代理，避免清理其他用途的官方代理")
-        if self.updating_credentials:
-            raise ApiProblem(409, "凭据更新正在进行，请稍后再试")
+    async def clean_proxies(self, data):
+        if self.updating_credentials or self.gateway_operations:
+            raise ApiProblem(409, "网关、配置或清理操作正在进行，请稍后再试")
+        self.updating_credentials = True  # Same owning-loop guard as config and gateway mutations.
         try:
-            if not getattr(self.client, "jwt", None) and not getattr(self.client, "api_key", None):
-                self.client.login()
-            res = self.client.clean_clients()
-        except Exception as exc:
-            raise ApiProblem(500, f"清理网页端 Proxies 失败: {exc}")
-        with self.account_lock:
-            self.account_cache = (0, None)
-        return {
-            "ok": True,
-            "proxies_removed": res.get("proxies_removed", 0),
-            "clients_reset": bool(res.get("clients_reset", False)),
-            "message": f"成功删除网页端 PROXIES 代理实例: {res.get('proxies_removed', 0)} 个"
-        }
+            saved, _, _, _ = self.config_editor.read()
+            if config_changed(self.config, saved, (*IDENTITY_FIELDS, *ACCOUNT_FIELDS)):
+                raise ApiProblem(409, "账号配置已变更，请重新加载配置后再清理")
+            enabled = [g['id'] for g in await self.manager.list_gateways() if g['enabled']]
+            if enabled and data.get('stop_gateways') is not True:
+                raise ApiProblem(409, "请先停用所有网关再清理，避免代理被自动补建")
+            clients = dict(self.client.clients) if isinstance(self.client, AccountPool) else {}
+            if any(self.config.get(key) for key in CREDENTIAL_FIELDS):
+                clients[''] = ('单账号配置', self.legacy_client)
+            if not clients:
+                raise ApiProblem(400, "没有配置可清理的账号")
+            for gid in enabled:
+                await self.manager.stop_gateway(gid)
+            inventories, accounts = {}, []
+            async with self.manager._create_lock, self.manager._cleanup_lock:
+                for key, (name, client) in clients.items():
+                    try:
+                        removed, remaining = await asyncio.to_thread(client.clear_hosted_proxies)
+                    except Exception:
+                        # A malformed upstream reply must not skip subsequent accounts.
+                        removed, remaining = 0, None
+                    if remaining is not None:
+                        inventories[key] = remaining
+                    accounts.append(dict(name=name, proxies_removed=removed,
+                                         remaining=None if remaining is None else len(remaining)))
+                self.manager.reconcile_hosted_inventory(inventories)
+            await asyncio.to_thread(self._reset_account_cache)
+            return dict(ok=all(row['remaining'] == 0 for row in accounts), accounts=accounts,
+                        gateways_stopped=len(enabled),
+                        proxies_removed=sum(row['proxies_removed'] for row in accounts))
+        finally:
+            self.updating_credentials = False
 
     async def update_settings(self, data):
         if self.updating_credentials or self.gateway_operations:
@@ -594,7 +612,7 @@ class ManagementApp:
         if path == "/api/account" and method == "GET":
             return self.account()
         if path == "/api/proxies/clean" and method == "POST":
-            return self.clean_proxies()
+            return self.call(self.clean_proxies(data))
         if path == "/api/settings":
             if method == "GET":
                 return self.settings()

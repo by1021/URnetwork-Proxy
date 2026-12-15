@@ -390,6 +390,29 @@ class URClient:
         """
         return self._request("/network/remove-client", method="POST", body={"client_id": client_id})
 
+    def clear_hosted_proxies(self):
+        """Delete hosted proxies only and verify against the authoritative inventory."""
+        with self._lock:
+            try:
+                ids = dict.fromkeys(self.list_proxy_ids())
+            except (RuntimeError, ValueError):
+                return 0, None
+            removed = 0
+            for cid in ids:
+                try:
+                    result = self.remove_proxy(cid)
+                    if result is not False and not (isinstance(result, dict) and
+                                                     (result.get('error') or result.get('ok') is False)):
+                        removed += 1
+                except (RuntimeError, ValueError):
+                    # A rejected or timed-out deletion is not proof the proxy remains.
+                    # The final inventory also covers a concurrent deletion elsewhere.
+                    continue
+            try:
+                return removed, set(self.list_proxy_ids())
+            except (RuntimeError, ValueError):
+                return removed, None
+
     def clean_all_proxies(self):
         """
         清理所有已创建的代理实例 (完全清空 https://ur.io 网页上的 Proxies 列表)

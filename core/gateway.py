@@ -261,6 +261,29 @@ class GatewayManager:
         """Credential guard: active/draining/pending IDs or an in-flight allocation."""
         return bool(self._owned or self._inflight_creates)
 
+    def reconcile_hosted_inventory(self, inventories):
+        """Caller holds the create and cleanup locks; inventories are keyed by owner."""
+        self.invalidate_proxy_capabilities()
+        missing = {}
+        for cid, item in self._owned.items():
+            parts = cid.split('.', 2)
+            owner, remote_id = (parts[1], parts[2]) if len(parts) == 3 and parts[0] == 'pool' else ('', cid)
+            if owner in inventories and remote_id not in inventories[owner]:
+                missing[cid] = item
+        if missing:
+            for cid in missing:
+                del self._owned[cid]
+            try:
+                self._persist()
+            except OSError:
+                self._owned.update(missing)
+                raise
+        # Stop may have already reclaimed every ID before the inventory read.
+        pending = {item.gateway_id for item in self._owned.values()}
+        for g in self._gateways.values():
+            if g.last_error == 'owned_cleanup_pending' and g.id not in pending:
+                g.last_error = ''
+
     def replace_pool(self, client):
         """Called on the owning loop under the create lock after config persistence."""
         self.client = client
