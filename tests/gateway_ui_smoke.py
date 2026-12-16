@@ -92,6 +92,23 @@ def main():
                 assert all(c["target"] == "US" and c["location_id"] == "us-country" for c in client.creates)
                 assert "fixture-1" in client.removed
 
+                # A unique-exit rotation keeps client_id but must report the new IP.
+                async def enable_unique_exit():
+                    runtime = next(g for g in manager._gateways.values() if g.config["name"] == "US verified fixture")
+                    runtime.upstream["unique_exit"] = True
+                    return runtime.upstream["client_id"]
+                held_id = app.call(enable_unique_exit())
+                client.rotate_proxy_exit = lambda cid: {"ok": True}
+                samples[:] = [sample("US", "203.0.113.9")]
+                card.get_by_role("button", name="换线 US verified fixture", exact=True).click()
+                expect(page.locator("#toasts")).to_contain_text("换线完成！当前出口 IP: 203.0.113.9")
+                assert next(g for g in app.call(manager.list_gateways()) if g["name"] == "US verified fixture")["active_client_id"] == held_id
+                async def disable_unique_exit():
+                    runtime = next(g for g in manager._gateways.values() if g.config["name"] == "US verified fixture")
+                    runtime.upstream["unique_exit"] = False
+                app.call(disable_unique_exit())
+                samples[:] = [sample("US", "203.0.113.9")]
+
                 # A rejected country edit keeps the old binding and reports failure,
                 # rather than pretending the requested new country was saved.
                 card.get_by_role("button", name="编辑 US verified fixture", exact=True).click()
@@ -118,8 +135,8 @@ def main():
                 samples[:] = [sample("VN")]
                 card.get_by_role("button", name="换线 US verified fixture", exact=True).click()
                 expect(page.locator("#toasts")).to_contain_text("出口国家与所选国家不一致")
-                expect(page.locator("#toasts")).not_to_contain_text("换线完成")
-                expect(card).to_contain_text("203.0.113.2")
+                expect(page.locator("#toasts")).not_to_contain_text("换线完成！当前出口 IP: 203.0.113.2")
+                expect(card).to_contain_text("203.0.113.9")
                 page.get_by_role("button", name="新建网关", exact=True).click()
                 expect(page.get_by_label("本地端口", exact=True)).to_have_value("31002")
                 page.get_by_label("网关名称", exact=True).fill("US rejected fixture")

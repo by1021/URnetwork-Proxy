@@ -917,7 +917,7 @@ class GatewayManager:
         req_residential = bool(cfg.get("residential_only", True))
         max_attempts = 4 if (is_rotation or req_residential or cfg["mode"] != "best") else 1
         failure = self._pool_failure if background else self._failure
-        best_candidate = None
+        residential_failure = False
         country_failure = ""
 
         for attempt in range(max_attempts):
@@ -943,26 +943,20 @@ class GatewayManager:
                 await self._discard(upstream["client_id"])
                 continue
 
-            # Rule 2: Residential filter
             if req_residential and not is_res:
-                if best_candidate is None and (not old_ip or new_ip != old_ip):
-                    best_candidate = candidate
-                else:
-                    await self._discard(upstream["client_id"])
+                await self._discard(upstream["client_id"])
+                residential_failure = True
+                failure(g, "residential_supply_unavailable")
                 continue
 
-            # Both rules passed!
-            if best_candidate is not None and best_candidate[0]["client_id"] != upstream["client_id"]:
-                await self._discard(best_candidate[0]["client_id"])
             if not self._eligible_candidate(upstream["client_id"]):
                 await self._discard(upstream["client_id"])
                 return None
             return candidate
 
-        if best_candidate is not None:
-            if self._eligible_candidate(best_candidate[0]["client_id"]):
-                return best_candidate
-            await self._discard(best_candidate[0]["client_id"])
+        if residential_failure:
+            self._backoff(g)
+            failure(g, "residential_supply_unavailable")
         if country_failure:
             self._backoff(g)
             failure(g, country_failure)
@@ -1114,7 +1108,7 @@ class GatewayManager:
         result = await self._probe_result(member.upstream)
         if not self._alive(g, generation) or g.members.get(cid) is not member:
             return False
-        if result["ok"] and not self._country_error(g.config, result):
+        if result["ok"] and not self._exit_error(g.config, result):
             member.state, member.result, member.error, member.failures = "ready", result, "", 0
             member.failed_at = 0
             if g.upstream is None:
@@ -1146,7 +1140,7 @@ class GatewayManager:
                     return False
                 result = await self._probe_result(member.upstream)
                 if (self._alive(g, generation) and result["ok"]
-                        and not self._country_error(g.config, result) and g.members.get(cid) is member):
+                        and not self._exit_error(g.config, result) and g.members.get(cid) is member):
                     member.state, member.result, member.error, member.failures = "ready", result, "", 0
                     member.failed_at = 0
                     if g.upstream is None:
@@ -1243,18 +1237,66 @@ class GatewayManager:
                 if g.relay is None:
                     await self._start(g, generation)
                 else:
-                    await self._rotate(g, generation)
+                    await self._rotate(g, generation, manual=True)
             return self._snapshot(g)
 
-    async def _rotate(self, g: _Gateway, generation: int) -> None:
-        for upstream in self._ordered_upstreams(g):
-            if (g.upstream is None or upstream["client_id"] != g.upstream["client_id"]) and g.members[upstream["client_id"]].result.get("exit_ip") != g.exit_ip:
-                self._activate(g, upstream["client_id"])
+    async def _rotate(self, g: _Gateway, generation: int, *, manual: bool = False) -> None:
+        if manual and g.upstream is not None:
+            upstream = g.upstream
+            cid = upstream["client_id"]
+            member = g.members.get(cid)
+            rotate = getattr(self.client, "rotate_proxy_exit", None)
+            if upstream.get("unique_exit") and rotate is not None and member is not None:
+                revision, client = g.revision, self.client
+                old_ip = g.exit_ip
+                error = "exit_rotation_failed"
+                try:
+                    response = await asyncio.to_thread(rotate, cid)
+                    if not isinstance(response, dict) or response.get("error"):
+                        raise ValueError("exit rotation rejected")
+                    result = await self._probe_result(upstream)
+                    if (not self._alive(g, generation) or revision != g.revision
+                            or g.members.get(cid) is not member or self.client is not client):
+                        return
+                    constraint_error = self._exit_error(g.config, result) if result["exit_ip"] else ""
+                    error = constraint_error or ("" if result["ok"] else "candidate_probe_failed")
+                    if not error and (not result["exit_ip"] or result["exit_ip"] == old_ip):
+                        error = "exit_ip_unchanged"
+                    if not error:
+                        member.result, member.state, member.failures = result, "ready", 0
+                        self._activate(g, cid)
+                        g.rotations += 1
+                        g.pool_error = ""
+                        return
+                    if constraint_error:
+                        # The remote change cannot be rolled back; block an invalid exit.
+                        self._retire(g, cid, immediate=True)
+                        self._failure(g, error, "error")
+                        return
+                except Exception:
+                    pass
+                if (self._alive(g, generation) and revision == g.revision
+                        and g.members.get(cid) is member and self.client is client):
+                    self._pool_failure(g, error)
+                    g.next_check = self._clock()
                 return
-        keep_running = self._confirmed_free() and g.upstream is not None and g.status == "running"
+        if not manual:
+            for upstream in self._ordered_upstreams(g):
+                if (g.upstream is None or upstream["client_id"] != g.upstream["client_id"]) and g.members[upstream["client_id"]].result.get("exit_ip") != g.exit_ip:
+                    self._activate(g, upstream["client_id"])
+                    return
+        keep_running = g.upstream is not None and g.status == "running"
         candidate = await self._candidate(g, g.config, generation, is_rotation=True, background=keep_running)
         if candidate is not None:
             self._switch(g, candidate)
+        elif manual and keep_running and not g.pool_error:
+            self._pool_failure(g, "exit_ip_unchanged")
+
+    @staticmethod
+    def _exit_error(cfg: dict[str, Any], result: dict[str, Any]) -> str:
+        return (GatewayManager._country_error(cfg, result)
+                or ("residential_supply_unavailable" if cfg.get("residential_only", True)
+                    and result.get("is_residential") is not True else ""))
 
     def _apply_probe(self, g: _Gateway, result: dict[str, Any]) -> None:
         g.probe_errors = dict(result["probe_errors"])
@@ -1294,7 +1336,7 @@ class GatewayManager:
         if not self._alive(g, generation) or g.members.get(cid) is not member:
             return
         member.last_check = _timestamp()
-        country_error = self._country_error(g.config, result) if result["ok"] or result["exit_ip"] else ""
+        country_error = self._exit_error(g.config, result) if result["ok"] or result["exit_ip"] else ""
         active = g.upstream is not None and g.upstream["client_id"] == cid
         if country_error:
             if active:
@@ -1366,7 +1408,7 @@ class GatewayManager:
             g.next_check = self._clock() + g.config["interval"]
             # Every observed live exit needs a country check, independently of
             # another leg's connectivity failure. Total outages keep retry rules.
-            country_error = self._country_error(g.config, result) if result["ok"] or result["exit_ip"] else ""
+            country_error = self._exit_error(g.config, result) if result["ok"] or result["exit_ip"] else ""
             if country_error:
                 previous = g.upstream
                 self._retire(g, previous["client_id"], immediate=True)

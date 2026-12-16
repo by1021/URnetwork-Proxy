@@ -75,6 +75,59 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.01)
         self.fail("pool did not reach expected ready count")
 
+    async def test_strict_residential_exhaustion(self):
+        async def probe(upstream):
+            return sample("US", residential=False)
+        self.manager._probe = probe
+        row = await self.create(residential_only=True, pool_size=1, auto_heal=False)
+        self.assertFalse(row["active_client_id"])
+        self.assertEqual(row["last_error"], "residential_supply_unavailable")
+        self.assertEqual(len(self.client.removed), len(self.client.creates))
+
+    async def test_manual_rotate_prefers_fresh_allocation_over_backup(self):
+        row = await self.create(pool_size=2)
+        row = await self.filled(row["id"], 2)
+        rotated = await self.manager.rotate_gateway(row["id"])
+        self.assertEqual(rotated["active_client_id"], "pool-3")
+
+    async def test_manual_unique_exit_changes_ip_without_allocation(self):
+        row = await self.create(pool_size=1)
+        gateway = self.manager._gateways[row["id"]]
+        gateway.upstream["unique_exit"] = True
+        def rotate(cid):
+            self.client.rotated.append(cid)
+            return {"ok": True}
+        self.client.rotate_proxy_exit = rotate
+        async def probe(upstream):
+            return sample("US", "203.0.113.99")
+        self.manager._probe = probe
+        result = await self.manager.rotate_gateway(row["id"])
+        self.assertEqual(result["exit_ip"], "203.0.113.99")
+        self.assertEqual(result["rotations"], 1)
+        self.assertEqual(len(self.client.creates), 1)
+        self.assertEqual(self.client.rotated, ["pool-1"])
+
+    async def test_manual_unique_exit_same_ip_is_not_success(self):
+        row = await self.create(pool_size=1)
+        self.manager._gateways[row["id"]].upstream["unique_exit"] = True
+        self.client.rotate_proxy_exit = lambda cid: {"ok": True}
+        result = await self.manager.rotate_gateway(row["id"])
+        self.assertEqual(result["exit_ip"], row["exit_ip"])
+        self.assertEqual(result["rotations"], 0)
+        self.assertEqual(result["pool_error"], "exit_ip_unchanged")
+        self.assertEqual(len(self.client.creates), 1)
+
+    async def test_manual_rotation_blocks_datacenter_despite_partial_probe_failure(self):
+        row = await self.create(pool_size=1, residential_only=True)
+        self.manager._gateways[row["id"]].upstream["unique_exit"] = True
+        self.client.rotate_proxy_exit = lambda cid: {"ok": True}
+        async def probe(upstream):
+            return sample("US", "203.0.113.99", residential=False, socks_ok=False)
+        self.manager._probe = probe
+        result = await self.manager.rotate_gateway(row["id"])
+        self.assertFalse(result["active_client_id"])
+        self.assertEqual(result["last_error"], "residential_supply_unavailable")
+
     async def test_defaults_and_first_ready_then_three_without_secret_snapshot(self):
         self.assertEqual(_validate({})["pool_size"], 3)
         row = await self.create()

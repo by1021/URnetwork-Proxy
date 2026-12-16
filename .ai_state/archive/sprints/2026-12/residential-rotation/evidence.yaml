@@ -1,0 +1,10 @@
+sprint: "residential-rotation"
+shipped: "2026-12-16T00:00:16.072Z"
+tree_sha: "364fd25346cd00e760770769d86064494a8d4740"
+review: {run: "cb387e74-26f2-4887-a600-2c0093fb7ffc", verdict: "PASS"}
+final: {id: "969567df14f2", command: "python3 -m unittest discover -s tests", kind: "test", exit: 0}
+acceptance:
+  - {id: AC1, text: "非家宽候选全清理，返回 residential_supply_unavailable，不激活。", evidence: ["969567df14f2"]}
+  - {id: AC2, text: "手动优先官方轮换，验证新 IP、国家及家宽，成功仅计数一次，同 IP 明确报错。", evidence: ["969567df14f2"]}
+  - {id: AC3, text: "无轮换接口则申请新候选，不复用备用；额度不足保留健康资源。", evidence: ["969567df14f2"]}
+  - {id: AC4, text: "新回归先红后绿，全量测试通过，前端错误中文可读。", evidence: ["969567df14f2"]}

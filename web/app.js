@@ -38,6 +38,9 @@
     hourly_creation_limit: '已达每小时创建上限', remote_create_failed: '远端代理创建失败',
     invalid_create_response: '远端创建响应无效', duplicate_client_id: '远端返回重复的代理标识',
     candidate_probe_failed: '候选代理检查失败', upstream_probe_failed: '上游健康检查失败',
+    residential_supply_unavailable: '暂无已验证的家宽出口，已拦截机房或未验证 IP',
+    exit_rotation_failed: '上游出口轮换失败，保留代理资源并重新检查',
+    exit_ip_unchanged: '上游尚未提供不同出口 IP，当前线路保留',
     exit_country_mismatch: '出口国家与所选国家不一致，已拦截；只重试所选国家节点',
     exit_country_unverified: '出口国家暂未验证，已暂停连接；等待国家数据恢复后重试',
     state_write_failed: '网关状态保存失败', orphan_cleanup_pending: '历史资源回收中，等待完成',
@@ -711,7 +714,7 @@
       const res = await api(`/api/gateways/${encodeURIComponent(id)}/${action}`, 'POST', {});
       await refreshAfterMutation(); loadEvents();
       if (state.authenticated) {
-        const unchanged = action === 'rotate' && res?.active_client_id === gateway.active_client_id;
+        const unchanged = action === 'rotate' && res?.exit_ip === gateway.exit_ip;
         const reason = res?.last_error || (unchanged ? res?.pool_error : '');
         if (reason) toast(eventMessage(reason));
         else if (action === 'rotate') {

@@ -114,7 +114,8 @@ class GatewayCountryTests(unittest.IsolatedAsyncioTestCase):
         rotated = await self.mgr.rotate_gateway(gateway["id"])
         self.assertEqual(rotated["exit_ip"], gateway["exit_ip"])
         self.assertEqual(rotated["country_code"], "US")
-        self.assertEqual(rotated["last_error"], "exit_country_mismatch")
+        self.assertEqual(rotated["status"], "running")
+        self.assertEqual(rotated["pool_error"], "exit_country_mismatch")
         self.assertEqual(self.mgr._gateways[gateway["id"]].upstream["client_id"], "fixture-1")
         self.assertNotIn("fixture-1", self.client.removed)
 

@@ -16,3 +16,4 @@ config.json
 # Persistent local data directory
 data/*
 !data/.gitkeep
+.ai_state/.runtime/
